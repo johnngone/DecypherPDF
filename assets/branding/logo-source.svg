@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+<title id="title">ScribeMaster</title>
+<rect width="64" height="64" rx="15" fill="#123342"/>
+<path fill="#70e4c1" d="M50 7c-16 1-31 11-31 24l11-6-10 11 8-2c12-2 20-12 22-27Z"/>
+<path fill="#fff" d="M43 14 19 34c-7 7-5 12 4 12h12c5 0 4 4-3 5H10l-3 4h25c14-1 17-14 4-14H24c-4 0-4-2-1-5Z"/>
+</svg>

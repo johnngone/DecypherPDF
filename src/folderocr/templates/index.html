@@ -1,0 +1,23 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScribeMaster</title>
+{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css"><script defer src="/static/app.js"></script></head><body>
+{% include 'header.html' %}
+<main class="home">
+<aside id="left">
+<h2>New scan<button class="mobile quiet" onclick="document.body.classList.remove('uploading')">Close</button></h2>
+<input hidden type="file" id="files" multiple accept=".pdf,.jpg,.jpeg,.png,.tiff,.tif">
+<button id="drop" onclick="files.click()"><i data-icon="upload"></i><strong>Drop files here</strong><small>PDF, JPG, PNG or TIFF</small><span>Browse files</span></button>
+<div id="loading" hidden></div>
+<h3>Processing</h3>
+<label>Compression<select id="compression"><option value="custom">Smart lossy</option><option value="lossless">Lossless</option></select></label>
+<label>Color<select id="color"><option value="auto">Automatic</option><option value="preserve">Preserve color</option><option value="mono">Monochrome</option></select></label>
+<p id="hint"></p>
+<h3>Output</h3>
+<div class="deliver"><i data-icon="doc"></i>Searchable PDF</div><div class="deliver"><i data-icon="archive"></i>Original .7z</div>
+</aside>
+<section class="library">
+<div class="top row"><h1 class="flex">History</h1><button class="mobile primary" onclick="document.body.classList.add('uploading')">+ Scan</button><label class="search"><i data-icon="search"></i><input type="search" id="search" aria-label="Search history" placeholder="Search documents"></label><button class="soft desktop" id="pause" onclick="pauseQueue()">Pause queue</button></div>
+<nav id="filters"></nav>
+<div id="bulk" class="row" hidden></div>
+<div id="history" tabindex="0"></div>
+<footer class="row"><span id="summary" class="flex"></span><span id="capacity"></span></footer></section>
+</main></body></html>

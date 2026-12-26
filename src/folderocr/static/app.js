@@ -1,0 +1,928 @@
+"use strict";
+const $ = (id) => document.getElementById(id),
+  vis = (id, v) => ($(id).hidden = !v);
+const icons = {
+  gear: "M10 2h4l1 3 3 1 3-1 2 4-3 2v3l2 2-2 4-3-1-3 1-1 2H9l-1-3-2-1-3 1-2-4 3-2v-3L2 8l2-4 3 1 2-1Z M16 12a4 4 0 1 0-8 0 4 4 0 1 0 8 0",
+  upload: "M12 16V3m-6 6 6-6 6 6M3 15v5h18v-5",
+  doc: "M5 2h9l5 5v15H5ZM14 2v6h5M9 12h6m-6 4h6",
+  archive: "M3 3h18v5H3ZM5 8v13h14V8M10 12h4",
+  search: "M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0m-2 5 6 6",
+  back: "M21 12H3m7-7-7 7 7 7",
+  undo: "M3 10h11a6 6 0 1 1 0 12H9M9 4l-6 6 6 6",
+  redo: "M21 10H10a6 6 0 1 0 0 12h5M15 4l6 6-6 6",
+  panel: "M3 4h18v16H3ZM15 4v16",
+  down: "M12 3v13m-5-5 5 5 5-5M3 17v4h18v-4",
+  empty: "M3 13 7 4h10l4 9v7H3ZM3 13h6l1 3h4l1-3h6",
+};
+const icon = (k) =>
+  '<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="' +
+  icons[k] +
+  '"/></svg>';
+document
+  .querySelectorAll("[data-icon]")
+  .forEach((e) => (e.outerHTML = icon(e.dataset.icon)));
+const esc = (t) =>
+  String(t ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const size = (n) =>
+  n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.round(n / 1024) + " KB";
+const btn = (title, fn, cl = "") =>
+  '<button class="' +
+  cl +
+  '" onclick="' +
+  esc(fn) +
+  '">' +
+  esc(title) +
+  "</button>";
+const field = (id, title, val, type = "text") =>
+  "<label>" +
+  esc(title) +
+  '<input id="' +
+  id +
+  '" type="' +
+  type +
+  '" value="' +
+  esc(val) +
+  '"></label>';
+const check = (id, title, val) =>
+  '<label><input type="checkbox" id="' +
+  id +
+  '" ' +
+  (val ? "checked" : "") +
+  "> " +
+  esc(title) +
+  "</label>";
+const select = (id, title, options, val) =>
+  "<label>" +
+  esc(title) +
+  '<select id="' +
+  id +
+  '">' +
+  Object.entries(options)
+    .map(
+      ([k, v]) =>
+        '<option value="' +
+        esc(k) +
+        '" ' +
+        (val == k ? "selected" : "") +
+        ">" +
+        esc(v) +
+        "</option>",
+    )
+    .join("") +
+  "</select></label>";
+const modal = $("modal");
+let timer;
+function toast(t, ms = 4500) {
+  clearTimeout(timer);
+  let el = $("toast");
+  (modal.open ? modal : document.body).append(el);
+  el.textContent = t;
+  el.hidden = false;
+  if (ms) timer = setTimeout(() => (el.hidden = true), ms);
+}
+function show(title, html) {
+  document.body.append($("toast"));
+  modal.innerHTML =
+    '<div class="modalHead row"><h2 class="flex">' +
+    esc(title) +
+    "</h2>" +
+    btn("✕", "modal.close()", "quiet") +
+    '</div><div class="modalBody">' +
+    html +
+    "</div>";
+  if (!modal.open) modal.showModal();
+  modal.scrollTop = 0;
+}
+modal.onclose = () => document.body.append($("toast"));
+window.addEventListener("unhandledrejection", (e) => {
+  toast(e.reason?.message || "Operation failed");
+  document.body.classList.remove("busy");
+});
+async function api(url, data, method) {
+  const r = await fetch(url, {
+    method: method || (data ? "POST" : "GET"),
+    ...(data instanceof FormData
+      ? { body: data }
+      : data
+        ? {
+            body: JSON.stringify(data),
+            headers: { "Content-Type": "application/json" },
+          }
+        : {}),
+  });
+  if (r.status === 401) {
+    location.href = "/login";
+    throw Error("Sign in required");
+  }
+  const x = await r
+    .json()
+    .catch(() => ({ detail: "The request failed. Check the job log." }));
+  if (!r.ok)
+    throw Error(
+      typeof x.detail === "string"
+        ? x.detail
+        : "Check the values and try again.",
+    );
+  return x;
+}
+let sys,
+  assistant,
+  profile,
+  config,
+  selected = new Set(),
+  jobs = [],
+  order = [],
+  filter = sessionStorage.getItem("filter") || "All",
+  activeJob;
+const home = !!$("history");
+async function statusInfo() {
+  [sys, assistant] = await Promise.all([
+    api("/api/status"),
+    api("/api/v1/assistant"),
+  ]);
+  config = sys.settings;
+  profile = sys.profiles.smart;
+  $("health").textContent = sys.health.ok
+    ? (config.paused ? "Paused" : "Ready") +
+      "  ·  " +
+      { offline: "AI off", local: "Local AI", cloud: "Cloud AI" }[
+        assistant.config.mode
+      ]
+    : "Check system";
+  $("health").classList.toggle("warn", !sys.health.ok || config.paused);
+  if (home)
+    $("pause").textContent = config.paused ? "Resume queue" : "Pause queue";
+}
+const settingTabs = [
+  "Folders",
+  "Processing",
+  "Assistant",
+  "Resources",
+  "Storage",
+  "System",
+];
+async function settings(tab = 0) {
+  await statusInfo();
+  const a = assistant.config,
+    r = config.resources,
+    ocr = profile.files.ocr,
+    archive = profile.files.originals;
+  const sub = (s) => s.replace(/\/?\{relative_dir\}$/, "");
+  const folders = (id, label, mount, val) =>
+    "<label>" +
+    label +
+    '<div class="row"><select style="width:118px" id="' +
+    id +
+    'Mount" ' +
+    (id === "watch" ? "disabled" : "") +
+    ">" +
+    (id === "watch"
+      ? '<option value="input">/input</option>'
+      : ["output", "originals"]
+          .map(
+            (k) =>
+              "<option " +
+              (mount === k ? "selected" : "") +
+              ' value="' +
+              k +
+              '">/' +
+              k +
+              "</option>",
+          )
+          .join("")) +
+    '</select><input class="flex" id="' +
+    id +
+    '" value="' +
+    esc(val) +
+    '" placeholder="Subfolder">' +
+    btn("Browse", "browse('" + id + "')") +
+    "</div></label>";
+  const content = [
+    check("watchOn", "Watch for new files", config.watch) +
+      folders("watch", "Watch folder", "input", config.watch_path) +
+      folders("out", "Searchable PDFs", ocr.destination, sub(ocr.subfolder)) +
+      folders(
+        "arc",
+        "Original archives",
+        archive.destination,
+        sub(archive.subfolder),
+      ) +
+      '<p>Choose folders inside the mounted storage. Change the host mappings in Docker or Unraid. Existing documents stay in their saved locations.</p><div id="picker"></div>' +
+      btn("Test folders", "testFolders()", "soft"),
+    select(
+      "defMode",
+      "Compression",
+      { custom: "Smart lossy", lossless: "Lossless" },
+      profile.image_mode,
+    ) +
+      select(
+        "defColor",
+        "Color",
+        { auto: "Automatic", preserve: "Preserve color", mono: "Monochrome" },
+        profile.color_policy,
+      ) +
+      select(
+        "modelSize",
+        "OCR model",
+        { small: "Small", medium: "Medium" },
+        profile.model,
+      ) +
+      field("ocrDpi", "OCR resolution (dpi)", profile.ocr_dpi, "number") +
+      field(
+        "sizeTarget",
+        "Soft target in MB · 0 for automatic",
+        profile.target_mb,
+        "number",
+      ) +
+      field(
+        "settle",
+        "Watch delay in seconds",
+        config.stable_seconds,
+        "number",
+      ) +
+      field(
+        "quality",
+        "Archive level (0–9)",
+        archive.compression_level,
+        "number",
+      ) +
+      "<p>Applies to new scans and automatic folder jobs.</p>",
+    select(
+      "provider",
+      "Mode",
+      { offline: "Offline", local: "Local", cloud: "Cloud" },
+      a.mode,
+    ) +
+      '<div id="providerOptions"><div class="row wrap">' +
+      ["Ollama", "OpenAI", "DeepSeek", "OpenRouter"]
+        .map((v, i) => btn(v, "preset(" + i + ")", "soft"))
+        .join("") +
+      "</div>" +
+      field("endpoint", "API base URL", a.url) +
+      field("model", "Model", a.model) +
+      field(
+        "key",
+        assistant.has_key ? "API key · saved, leave empty to keep" : "API key",
+        "",
+        "password",
+      ) +
+      check("removeKey", "Forget saved key", false) +
+      check(
+        "automatic",
+        "Investigate ambiguous findings automatically",
+        a.automatic,
+      ) +
+      check(
+        "images",
+        "Allow selected image crops in cloud requests",
+        a.images,
+      ) +
+      '<p>Cloud mode sends selected OCR excerpts to the configured provider. Keys are stored on the server. Changing the endpoint clears the saved key.</p><div class="row">' +
+      field("rateIn", "USD / 1M input", a.input_rate, "number") +
+      field("rateOut", "USD / 1M output", a.output_rate, "number") +
+      '</div><div class="row">' +
+      field("cap", "Budget / document", a.per_job, "number") +
+      field("month", "Monthly budget", a.monthly, "number") +
+      "</div><p>Rates are examples. Enter your own provider rates for budget estimates.</p>" +
+      btn("Test saved connection", "testAI()", "soft") +
+      '<div id="models"></div></div>',
+    select(
+      "device",
+      "OCR device",
+      { auto: "Automatic", cpu: "CPU", gpu: "GPU" },
+      r.device,
+    ) +
+      select(
+        "management",
+        "Worker allocation",
+        { auto: "Automatic", manual: "Manual" },
+        r.management,
+      ) +
+      [
+        "ocr_workers",
+        "compression_workers",
+        "cpu_threads",
+        "concurrency",
+        "gpu_concurrency",
+        "ram_reserve_mb",
+        "gpu_reserve_mb",
+        "gpu_memory_mb",
+      ]
+        .map((k) => field(k, k.replaceAll("_", " "), r[k], "number"))
+        .join(""),
+    '<p>Drafts, previous revisions and original scans are retained for restoration. Preview cleanup leaves them intact.</p><div class="row">' +
+      btn("Clear previews", "cleanup('previews')") +
+      btn("Clear logs", "cleanup('logs')") +
+      "</div>" +
+      field(
+        "free",
+        "Minimum free space (MB)",
+        config.minimum_free_mb,
+        "number",
+      ) +
+      field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
+    "<b>ScribeMaster · 0.1.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
+      field("pass", "Set or change application password", "", "password") +
+      (assistant.password
+        ? check("removePass", "Remove password", false) +
+          '<form method="post" action="/logout"><button>Sign out</button></form>'
+        : "") +
+      "<h3>Diagnostics</h3><pre>" +
+      esc(JSON.stringify(sys.health, null, 2)) +
+      '</pre><a href="/api/config/export">Export processing configuration</a><label>Import processing configuration<input type="file" id="importer" accept=".json" onchange="importConfig()"></label>',
+  ];
+  show(
+    "Settings",
+    "<nav>" +
+      settingTabs
+        .map((v, i) => btn(v, "settings(" + i + ")", tab === i ? "on" : ""))
+        .join("") +
+      "</nav>" +
+      content[tab] +
+      "<hr>" +
+      btn("Save changes", "saveSettings(" + tab + ")", "primary"),
+  );
+  if (tab === 2) {
+    $("provider").onchange = () =>
+      vis("providerOptions", $("provider").value !== "offline");
+    $("provider").onchange();
+  }
+}
+async function importConfig() {
+  if (!confirm("Replace saved processing settings?")) return;
+  await api(
+    "/api/config/import",
+    JSON.parse(await $("importer").files[0].text()),
+  );
+  location.reload();
+}
+function preset(i) {
+  $("endpoint").value = [
+    "http://ollama:11434/v1",
+    "https://api.openai.com/v1",
+    "https://api.deepseek.com",
+    "https://openrouter.ai/api/v1",
+  ][i];
+  $("model").value = [
+    "qwen3.5:9b",
+    "gpt-4.1-mini",
+    "deepseek-flash",
+    "openai/gpt-4.1-mini",
+  ][i];
+  $("provider").value = i ? "cloud" : "local";
+  $("rateIn").value = [0, 0.1, 0.3, 0.1][i];
+  $("rateOut").value = [0, 0.5, 1.2, 0.5][i];
+}
+async function testAI() {
+  const all = await api("/api/v1/models");
+  $("models").innerHTML = select(
+    "available",
+    "Available models",
+    Object.fromEntries(all.map((k) => [k, k])),
+    $("model").value,
+  );
+  $("available").onchange = () => ($("model").value = $("available").value);
+}
+const folderUrl = (id) =>
+  "/api/v1/folders?mount=" +
+  $(id + "Mount").value +
+  "&sub=" +
+  encodeURIComponent($(id).value);
+async function browse(id) {
+  const data = await api(folderUrl(id));
+  $("picker").innerHTML =
+    '<h3>Choose folder</h3><div class="row">' +
+    btn("Root", "$('" + id + "').value='';browse('" + id + "')") +
+    data.entries
+      .map((k, n) => '<button data-folder="' + n + '">' + esc(k) + "</button>")
+      .join("") +
+    "</div>";
+  $("picker")
+    .querySelectorAll("[data-folder]")
+    .forEach(
+      (b) =>
+        (b.onclick = () => {
+          $(id).value = [$(id).value, data.entries[b.dataset.folder]]
+            .filter(Boolean)
+            .join("/");
+          browse(id);
+        }),
+    );
+}
+async function testFolders() {
+  for (let k of ["watch", "out", "arc"]) await api(folderUrl(k) + "&test=true");
+  toast("All three folders are writable");
+}
+async function saveSettings(t) {
+  const val = (id) => $(id).value.trim(),
+    num = (id) => Number(val(id)),
+    checked = (id) => $(id).checked;
+  if (t === 0) {
+    await testFolders();
+    config.watch = checked("watchOn");
+    config.watch_path = val("watch");
+    for (let [id, r] of [
+      ["out", profile.files.ocr],
+      ["arc", profile.files.originals],
+    ]) {
+      r.subfolder = [val(id), "{relative_dir}"].filter(Boolean).join("/");
+      r.destination = val(id + "Mount");
+    }
+  }
+  if (t === 1) {
+    Object.assign(profile, {
+      model: val("modelSize"),
+      image_mode: val("defMode"),
+      color_policy: val("defColor"),
+      ocr_dpi: num("ocrDpi"),
+      target_mb: num("sizeTarget"),
+    });
+    profile.files.originals.compression_level = num("quality");
+    config.stable_seconds = num("settle");
+  }
+  if (t === 2 || t === 5) {
+    let payload = { config: assistant.config };
+    if (t === 2) {
+      Object.assign(payload.config, {
+        mode: val("provider"),
+        url: val("endpoint"),
+        model: val("model"),
+        automatic: checked("automatic"),
+        images: checked("images"),
+        input_rate: num("rateIn"),
+        output_rate: num("rateOut"),
+        per_job: num("cap"),
+        monthly: num("month"),
+      });
+      if (checked("removeKey") || val("key"))
+        payload.key = checked("removeKey") ? "" : val("key");
+    } else if (val("pass") || $("removePass")?.checked)
+      payload.password = $("removePass")?.checked ? "" : val("pass");
+    await api("/api/v1/assistant", payload, "PUT");
+  } else {
+    if (t === 3)
+      for (let k of Object.keys(config.resources))
+        if ($(k))
+          config.resources[k] = ["management", "device"].includes(k)
+            ? val(k)
+            : num(k);
+    if (t === 4) {
+      config.minimum_free_mb = num("free");
+      config.max_upload_mb = num("uploadMax");
+    }
+    if (t < 2) await api("/api/profiles/smart", profile, "PUT");
+    await api("/api/settings", config, "PUT");
+  }
+  modal.close();
+  await statusInfo();
+  if (home) defaults();
+  else renderSide();
+  toast("Settings saved");
+}
+async function cleanup(k) {
+  const url = "/api/v1/cleanup?kind=" + k,
+    plan = await api(url, {});
+  if (
+    confirm(
+      "Clear across all documents? " +
+        plan.count +
+        " " +
+        k +
+        " (" +
+        size(plan.size) +
+        ")?",
+    )
+  ) {
+    await api(url + "&confirmed=true", {});
+    toast("Cleanup complete");
+  }
+}
+function defaults() {
+  $("compression").value = profile.image_mode;
+  $("color").value = profile.color_policy;
+  policy();
+}
+function policy() {
+  const loss = $("compression").value === "lossless";
+  $("color").disabled = loss;
+  if (loss) $("color").value = "preserve";
+  $("hint").textContent = loss
+    ? "Keep original pixels and colors. Add searchable text and optimize PDF structure."
+    : "Reduce clear text to 300 dpi. Protect fine drawings, covers and uncertain pages.";
+}
+const accepted = (files) =>
+  Array.from(files).filter((f) => /\.(pdf|png|tiff?|jpe?g)$/i.test(f.name));
+function choose(list) {
+  order = accepted(list);
+  if (!order.length) return toast("Choose a PDF, JPEG, PNG or TIFF.");
+  if (order.length !== list.length)
+    return toast("Remove unsupported files first.");
+  if (order.length === 1) return upload(false);
+  order.sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+  show(
+    "Process " + order.length + " files",
+    '<p>Process each file separately, or assemble a binder in the order below.</p><div id="order"></div>' +
+      field(
+        "combineName",
+        "Combined filename",
+        order[0].name.replace(/\.[^.]+$/, ""),
+      ) +
+      '<div class="row">' +
+      btn("Keep separate", "upload(false)") +
+      btn("Combine in order", "upload(true)", "primary") +
+      "</div>",
+  );
+  orderList();
+}
+const thumbs = new WeakMap();
+function orderList() {
+  $("order").innerHTML = order
+    .map(
+      (f, i) =>
+        '<div class="order row"><img alt="" id="preview' +
+        i +
+        '"><span class="flex clip">' +
+        esc(f.name) +
+        "</span>" +
+        btn("↑", "swap(" + i + ",-1)") +
+        btn("↓", "swap(" + i + ",1)") +
+        "</div>",
+    )
+    .join("");
+  order.forEach(async (f, i) => {
+    const e = $("preview" + i),
+      fd = new FormData();
+    fd.append("file", f);
+    if (!thumbs.has(f))
+      thumbs.set(
+        f,
+        fetch("/api/v1/thumbnail", { method: "POST", body: fd }).then((r) =>
+          r.ok ? r.blob() : null,
+        ),
+      );
+    const blob = await thumbs.get(f);
+    if (blob && e.isConnected) {
+      e.src = URL.createObjectURL(blob);
+      e.onload = () => URL.revokeObjectURL(e.src);
+    }
+  });
+}
+function swap(i, d) {
+  if (order[i + d]) {
+    [order[i], order[i + d]] = [order[i + d], order[i]];
+    orderList();
+  }
+}
+async function upload(group) {
+  let fd = new FormData();
+  for (let file of order) fd.append("files", file);
+  if (group) fd.append("name", $("combineName").value);
+  fd.append("profile", "smart");
+  fd.append(
+    "profile_options",
+    JSON.stringify({
+      ...profile,
+      image_mode: $("compression").value,
+      color_policy: $("color").value,
+    }),
+  );
+  modal.close();
+  document.body.classList.remove("uploading");
+  toast("Uploading…", 0);
+  const data = await api(group ? "/api/v1/combine" : "/api/upload", fd);
+  $("files").value = "";
+  filter = "All";
+  $("search").value = "";
+  toast(
+    data.errors.length
+      ? data.errors.map((e) => e.error).join(" · ")
+      : "Queued " + data.jobs.length + " document(s)",
+  );
+  await refresh();
+}
+const terminal = (j) =>
+  ["completed", "failed", "cancelled", "superseded"].includes(j.state);
+const title = (j) =>
+  j.display || j.outputs?.pdf?.split(/[\\/]/).pop() || j.relative;
+const download = (j, kind, t) =>
+  '<a class="btn" download href="/api/jobs/' +
+  j.id +
+  "/download/" +
+  kind +
+  '">' +
+  icon("down") +
+  t +
+  "</a>";
+async function refresh() {
+  jobs = await api("/api/jobs?history=true&limit=1000");
+  jobs = [...(await api("/api/jobs?limit=1000")), ...jobs];
+  draw();
+}
+function draw() {
+  const groups = {
+    All: (j) => !j.trashed,
+    Processing: (j) => !terminal(j),
+    "Needs review": (j) => j.finding_count && !j.trashed,
+    Completed: (j) => j.state === "completed" && !j.trashed,
+    Failed: (j) => ["failed", "cancelled"].includes(j.state),
+    Trash: (j) => j.trashed,
+  };
+  sessionStorage.setItem("filter", filter);
+  sessionStorage.setItem("search", $("search").value);
+  $("filters").innerHTML = Object.entries(groups)
+    .map(
+      ([k, fn]) =>
+        '<button class="' +
+        (filter === k ? "on" : "") +
+        '" onclick="filter=this.dataset.tab;draw()" data-tab="' +
+        k +
+        '">' +
+        k +
+        "<span>" +
+        jobs.filter(fn).length +
+        "</span></button>",
+    )
+    .join("");
+  const shown = jobs
+    .filter(groups[filter])
+    .filter((j) =>
+      title(j).toLowerCase().includes($("search").value.toLowerCase()),
+    );
+  $("history").innerHTML =
+    shown
+      .map((j) => {
+        let ready = j.state === "completed",
+          pct = Math.floor((100 * j.completed_pages) / (j.total_pages || 1)),
+          saved = Math.round((1 - j.output_bytes / j.source_bytes) * 100);
+        let badge = j.trashed
+          ? "In trash"
+          : !terminal(j)
+            ? j.state === "queued"
+              ? "Queued"
+              : j.completed_pages + " / " + j.total_pages
+            : !ready
+              ? j.state
+              : j.finding_count
+                ? j.finding_count + " to check"
+                : "Ready";
+        return (
+          '<div class="job row" data-id="' +
+          j.id +
+          '" tabindex="0" role="link">' +
+          (ready && !j.trashed
+            ? '<input aria-label="Select" type="checkbox" ' +
+              (selected.has(j.id) ? "checked" : "") +
+              ">"
+            : "") +
+          '<div class="file">' +
+          icon("doc") +
+          '</div><div class="flex"><strong class="clip">' +
+          esc(title(j)) +
+          '</strong><small class="clip">' +
+          (terminal(j)
+            ? (j.total_pages || "–") +
+              " pp · " +
+              size(j.source_bytes) +
+              (ready
+                ? " → " +
+                  size(j.output_bytes) +
+                  (saved > 0 ? " · " + saved + "% smaller" : "")
+                : "") +
+              " · " +
+              new Date(1000 * (j.finished || j.created)).toLocaleString()
+            : esc(j.stage)) +
+          "</small>" +
+          (!terminal(j)
+            ? '<progress value="' + pct + '" max="100"></progress>'
+            : "") +
+          "</div>" +
+          (j.draft ? '<span class="desktop badge blue">Draft</span>' : "") +
+          '<span class="badge ' +
+          (j.trashed
+            ? "red"
+            : !terminal(j)
+              ? "blue"
+              : !ready
+                ? "red"
+                : j.finding_count
+                  ? "amber"
+                  : "") +
+          '" data-find="' +
+          !!j.finding_count +
+          '">' +
+          esc(badge) +
+          "</span>" +
+          (ready && !j.trashed ? download(j, "pdf", "PDF") : "") +
+          '<button class="quiet" title="Actions">•••</button></div>'
+        );
+      })
+      .join("") ||
+    '<div class="empty">' +
+      icon("empty") +
+      "<h2>" +
+      (jobs.length ? "No matching scans" : "Your scans will appear here") +
+      "</h2><p>" +
+      (jobs.length
+        ? "Choose another filter or search term."
+        : "Drop a manual or add a file to the watch folder.") +
+      "</p></div>";
+  $("summary").textContent =
+    shown.length +
+    (shown.length === 1 ? " document · " : " documents · ") +
+    jobs.filter((j) => !terminal(j)).length +
+    " active";
+  $("capacity").textContent = jobs.filter((j) => j.draft).length + " drafts";
+  vis("bulk", selected.size > 0);
+  $("bulk").innerHTML =
+    selected.size +
+    " selected " +
+    ["Download", "Reprocess", "Move", "Rename", "Trash", "Clear"]
+      .map((k) => btn(k, "bulkAction('" + k + "')"))
+      .join("");
+}
+function goJob(j, check = false) {
+  sessionStorage.setItem("scroll", $("history").scrollTop);
+  location.href = "/review/" + j.id + (check ? "?check=1" : "");
+}
+function jobInfo(j) {
+  activeJob = j;
+  let ready = j.state === "completed",
+    d = "/api/jobs/" + j.id;
+  show(
+    title(j),
+    "<p>" +
+      esc(j.stage) +
+      " · " +
+      esc(j.error) +
+      '</p><div class="row">' +
+      (j.trashed
+        ? btn("Restore", "manage('restore_file')")
+        : ready
+          ? download(j, "pdf", "PDF") +
+            download(j, "original-archive", "Original .7z") +
+            download(j, "original", "Source") +
+            btn("Rename", "manage('rename')") +
+            btn("Move", "manage('move_file')") +
+            btn("Trash", "manage('trash')", "danger") +
+            btn("Review", "goJob(activeJob)", "primary")
+          : btn(
+              terminal(j) ? "Retry" : "Cancel",
+              "jobAction('" + (terminal(j) ? "retry" : "cancel") + "')",
+            )) +
+      "</div><h3>Processing summary</h3><p>" +
+      esc(j.profile.name) +
+      " · " +
+      esc(j.actual_device) +
+      " · " +
+      j.completed_pages +
+      " pages · " +
+      Math.round(j.elapsed) +
+      " s</p><p>" +
+      esc(j.warnings.join(" ")) +
+      '</p><a target="_blank" href="' +
+      d +
+      '/log">Worker log</a>',
+  );
+}
+async function manage(action) {
+  let text =
+    action === "rename"
+      ? prompt(
+          "New filename without extension",
+          title(activeJob).replace(/\.pdf$/i, ""),
+        )
+      : action === "move_file"
+        ? prompt("Destination subfolder relative to each mount", "")
+        : "";
+  if (
+    text === null ||
+    !confirm(
+      "Apply " + action.replace("_", " ") + " to PDF and archive? " + text,
+    )
+  )
+    return;
+  await api("/api/v1/documents/" + activeJob.id + "/manage", {
+    action,
+    text,
+    confirmed: true,
+  });
+  modal.close();
+  if (home) refresh();
+  else location.href = "/";
+}
+async function bulkAction(k) {
+  if (k === "Clear") {
+    selected.clear();
+    draw();
+    return;
+  }
+  const set = jobs.filter((j) => selected.has(j.id));
+  const text =
+    k === "Move"
+      ? prompt("Destination subfolder")
+      : k === "Rename"
+        ? prompt("Common prefix for numbered documents")
+        : "";
+  if (
+    text === null ||
+    !confirm(
+      k +
+        " " +
+        set.length +
+        " documents? " +
+        (k === "Reprocess"
+          ? "Creates new copies from whole published source files. Page edits are excluded."
+          : text) +
+        "\n" +
+        set
+          .map(
+            (j, i) =>
+              title(j) +
+              (k === "Rename"
+                ? " → " + text + "_" + String(i + 1).padStart(3, "0") + ".pdf"
+                : ""),
+          )
+          .join("\n"),
+    )
+  )
+    return;
+  for (const [i, j] of set.entries()) {
+    if (k === "Download") {
+      let a = document.createElement("a");
+      a.href = "/api/jobs/" + j.id + "/download/pdf";
+      a.download = title(j);
+      a.click();
+    } else if (k === "Reprocess")
+      await api("/api/jobs/" + j.id + "/reprocess", { profile: "smart" });
+    else
+      await api("/api/v1/documents/" + j.id + "/manage", {
+        action: k === "Move" ? "move_file" : k.toLowerCase(),
+        text:
+          k === "Rename" ? text + "_" + String(i + 1).padStart(3, "0") : text,
+        confirmed: true,
+      });
+    selected.delete(j.id);
+  }
+  await refresh();
+}
+async function jobAction(a) {
+  await api("/api/jobs/" + activeJob.id + "/" + a, {});
+  modal.close();
+  refresh();
+}
+async function pauseQueue() {
+  await api("/api/queue/pause", { paused: !config.paused });
+  await statusInfo();
+}
+async function start() {
+  await statusInfo();
+  if (!home) return;
+  defaults();
+  $("compression").onchange = policy;
+  $("files").onchange = (e) => choose(e.target.files);
+  $("search").value = sessionStorage.getItem("search") || "";
+  $("search").oninput = draw;
+  document.ondragover = (e) => {
+    e.preventDefault();
+    $("drop").classList.add("drag");
+  };
+  document.ondragleave = () => $("drop").classList.remove("drag");
+  document.ondrop = (e) => {
+    e.preventDefault();
+    $("drop").classList.remove("drag");
+    choose(e.dataTransfer.files);
+  };
+  $("history").onclick = (e) => {
+    const row = e.target.closest(".job");
+    if (!row || e.target.closest("a")) return;
+    const j = jobs.find((j) => j.id === row.dataset.id);
+    if (e.target.matches("input")) {
+      if (e.target.checked) selected.add(j.id);
+      else selected.delete(j.id);
+      draw();
+      return;
+    }
+    if (j.trashed || e.target.closest("button") || !j.completed_pages)
+      return jobInfo(j);
+    goJob(j, e.target.dataset.find === "true");
+  };
+  $("history").onkeydown = (e) => {
+    if (e.key === "Enter" && e.target.matches(".job")) e.target.click();
+  };
+  await refresh();
+  $("history").scrollTop = Number(sessionStorage.getItem("scroll") || 0);
+  const stream = new EventSource("/api/events");
+  stream.addEventListener("refresh", refresh);
+  stream.onerror = () => ($("health").textContent = "Reconnecting…");
+  stream.onopen = statusInfo;
+  if (location.pathname === "/settings") settings();
+}
+const ready = start();

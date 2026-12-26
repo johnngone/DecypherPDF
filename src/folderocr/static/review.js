@@ -1,0 +1,1009 @@
+"use strict";
+const key = document.body.dataset.job,
+  base = "/api/v1/documents/" + key,
+  jobURL = "/api/jobs/" + key;
+let doc,
+  page = 1,
+  zoom = 1,
+  mode = "PDF",
+  tab = "Checklist",
+  area = null,
+  observer,
+  selection = false,
+  writing = false,
+  chatText = "",
+  scope = "page",
+  requesting = false,
+  follow = false;
+let rawMode = "source";
+function toggleRaw() {
+  rawMode =
+    rawMode === "source"
+      ? "raw"
+      : rawMode === "raw" && row().right
+        ? "right"
+        : "source";
+  paint(anchor());
+}
+const scrolls = [$("srcPages"), $("outPages")],
+  view = () => scrolls.find((v) => v.clientWidth);
+const row = () => doc.pages[page - 1];
+const mobile = () => innerWidth <= 780;
+function panel() {
+  document.body.classList.toggle("closed");
+  sessionStorage.setItem(
+    "closed",
+    document.body.classList.contains("closed") ? "1" : "0",
+  );
+}
+function width(w) {
+  const clamped = Math.min(650, Math.max(280, w), innerWidth * 0.48);
+  document.documentElement.style.setProperty("--side", clamped + "px");
+  localStorage.setItem("sidebar", clamped);
+}
+$("grip").onpointerdown = (e) => {
+  e.preventDefault();
+  $("grip").setPointerCapture(e.pointerId);
+  $("grip").onpointermove = (ev) => width(innerWidth - ev.clientX);
+};
+$("grip").onlostpointercapture = () => ($("grip").onpointermove = null);
+$("grip").onkeydown = (e) => {
+  if (["ArrowLeft", "ArrowRight"].includes(e.key))
+    width(
+      document.querySelector(".side").offsetWidth +
+        (e.key === "ArrowLeft" ? 20 : -20),
+    );
+};
+function updateToolbar() {
+  $("number").value = page;
+  $("total").textContent = "/ " + doc.pages.length;
+  $("zoom").textContent =
+    zoom === 1 ? "Fit width" : Math.round(100 * zoom) + "%";
+  $("undo").disabled = !doc.undo || writing;
+  $("redo").disabled = !doc.redo || writing;
+  $("revision").textContent =
+    doc.published === doc.cursor ? "Published" : "Draft";
+  $("revision").className =
+    "badge " + (doc.published === doc.cursor ? "" : "amber");
+  $("publish").disabled = doc.published === doc.cursor || writing;
+  const r = row(),
+    label = rawMode === "right" && r.right ? r.right : [r.source, r.number];
+  $("sourceName").textContent = label[0] + " · p. " + label[1];
+  $("raw").textContent =
+    rawMode === "source"
+      ? "Full scan"
+      : rawMode === "raw" && r.right
+        ? "Right half"
+        : "Align";
+  const f = r.info;
+  $("detail").textContent =
+    "Page " +
+    page +
+    " · " +
+    (f.kind || "Edited scan") +
+    " · " +
+    (f.encoding || "Source") +
+    (f.folio ? " · Printed " + f.folio : "") +
+    " · " +
+    doc.notes.filter((n) => n.page === page && !n.resolved).length +
+    " open notes";
+  if ($("scope")) $("scope").options[0].textContent = "Page " + page;
+}
+function jump(n, offset = 0) {
+  page = Math.min(doc.pages.length, Math.max(1, Math.trunc(n) || 1));
+  area = null;
+  clearMarks();
+  for (let v of scrolls) {
+    let el = v.children[page - 1];
+    v.scrollTop = el.offsetTop - 16 + offset * el.offsetHeight;
+  }
+  updateToolbar();
+  sessionStorage.setItem("p" + key, page);
+}
+function sync(v) {
+  if (!v.clientWidth) return;
+  const other = scrolls[1 - scrolls.indexOf(v)];
+  if (Math.abs(other.scrollTop - v.scrollTop) > 1)
+    other.scrollTop = v.scrollTop;
+  if (Math.abs(other.scrollLeft - v.scrollLeft) > 1)
+    other.scrollLeft = v.scrollLeft;
+  const limit = v.scrollTop + v.clientHeight * 0.36;
+  let lo = 0,
+    hi = v.children.length;
+  while (lo + 1 < hi) {
+    const i = (lo + hi) >> 1;
+    if (v.children[i].offsetTop < limit) lo = i;
+    else hi = i;
+  }
+  if (lo + 1 !== page) {
+    page = lo + 1;
+    area = null;
+    clearMarks();
+    updateToolbar();
+    sessionStorage.setItem("p" + key, page);
+  }
+}
+for (const v of scrolls) {
+  v.onscroll = () => sync(v);
+  v.onwheel = (e) => {
+    if (e.ctrlKey) {
+      e.preventDefault();
+      const b = v.getBoundingClientRect();
+      scale(e.deltaY < 0 ? 0.25 : -0.25, e.clientX - b.x, e.clientY - b.y);
+    }
+  };
+}
+function anchor(x, y) {
+  const v = view();
+  x = x ?? v.clientWidth / 2;
+  y = y ?? v.clientHeight / 2;
+  let el = v.children[page - 1];
+  return {
+    x,
+    y,
+    rx: (v.scrollLeft + x - el.offsetLeft) / el.offsetWidth,
+    ry: (v.scrollTop + y - el.offsetTop) / el.offsetHeight,
+  };
+}
+function moveTo(a) {
+  for (let v of scrolls) {
+    let el = v.children[page - 1];
+    v.scrollLeft = el.offsetLeft + el.offsetWidth * a.rx - a.x;
+    v.scrollTop = el.offsetTop + el.offsetHeight * a.ry - a.y;
+  }
+}
+function scale(d, x, y) {
+  let a = anchor(x, y);
+  zoom = d ? Math.min(5, Math.max(0.5, zoom + d)) : 1;
+  paint(a);
+}
+function textSVG(data, w, h) {
+  let svg =
+    '<svg viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none">';
+  let idx = 0;
+  for (let line of data) {
+    let [a, b, , c] = line.quad,
+      u = b[0] - a[0],
+      v = b[1] - a[1],
+      m = c[0] - a[0],
+      n = c[1] - a[1],
+      len = Math.hypot(u, v),
+      ht = Math.hypot(m, n);
+    if (!len || !ht) continue;
+    let hidden = line.origin !== "native";
+    if (!hidden && mode === "OCR only") continue;
+    let color = mode === "Overlay" ? "#b52011" : hidden ? "#1c2e3d" : "#25689b";
+    svg +=
+      '<text transform="matrix(' +
+      [u / len, v / len, m / ht, n / ht, ...a].join(" ") +
+      ')" y="' +
+      ht * 0.84 +
+      '" fill="' +
+      color +
+      '" font-size="' +
+      ht * 0.9 +
+      '" textLength="' +
+      len +
+      '" lengthAdjust="spacingAndGlyphs" ' +
+      (hidden ? 'data-line="' + idx++ + '"' : "") +
+      ">" +
+      esc(line.text) +
+      "</text>";
+  }
+  return svg + "</svg>";
+}
+function imageUrl(n, kind, el) {
+  let w = doc.pages[n - 1].size[0],
+    dpi = Math.max(
+      96,
+      Math.min(400, Math.ceil((72 * el.clientWidth * devicePixelRatio) / w)),
+    );
+  return base + "/pages/" + n + "/" + kind + "?rev=" + doc.rev + "&dpi=" + dpi;
+}
+async function loadSheet(el) {
+  if (el.dataset.loaded) return;
+  el.dataset.loaded = 1;
+  let n = +el.dataset.n,
+    src = el.parentNode === scrolls[0],
+    r = doc.pages[n - 1],
+    m = mode;
+  if (src || m !== "OCR only") {
+    let im = new Image();
+    im.alt = src ? "Source page " + n : "Output page " + n;
+    im.src = imageUrl(
+      n,
+      src ? (rawMode === "right" && !r.right ? "raw" : rawMode) : "output",
+      el,
+    );
+    if (src && rawMode !== "source") {
+      im.style.objectFit = "contain";
+    } else if (src) {
+      const [x, y, right, bottom] = r.region;
+      Object.assign(im.style, {
+        width: 100 / (right - x) + "%",
+        height: 100 / (bottom - y) + "%",
+        left: (-100 * x) / (right - x) + "%",
+        top: (-100 * y) / (bottom - y) + "%",
+      });
+    }
+    if (!src && m === "Overlay") im.style.opacity = 0.45;
+    el.append(im);
+  }
+  if (!src && m !== "PDF") {
+    let lines = await api(base + "/pages/" + n + "/lines?rev=" + doc.rev);
+    if (!el.isConnected || !el.dataset.loaded || mode !== m) return;
+    el.insertAdjacentHTML("beforeend", textSVG(lines, ...r.size));
+  }
+  if (!src || rawMode === "source") marks(el);
+}
+function paint(a) {
+  $("mode").innerHTML = ["PDF", "OCR only", "Overlay"]
+    .map((s) => btn(s, "setMode('" + s + "')", mode === s ? "on" : ""))
+    .join("");
+  observer?.disconnect();
+  observer = new IntersectionObserver(
+    (entries) => {
+      for (let item of entries) {
+        const el = item.target;
+        if (item.isIntersecting) loadSheet(el);
+        else {
+          el.replaceChildren();
+          delete el.dataset.loaded;
+        }
+      }
+    },
+    { rootMargin: "500px" },
+  );
+  for (let v of scrolls) {
+    v.innerHTML = doc.pages
+      .map(
+        (r, i) =>
+          '<div class="paper" data-n="' +
+          (i + 1) +
+          '" style="overflow:hidden;width:' +
+          zoom * 94 +
+          "%;aspect-ratio:" +
+          r.size[0] +
+          "/" +
+          r.size[1] +
+          '"></div>',
+      )
+      .join("");
+    for (const el of v.children) observer.observe(el);
+  }
+  if (a) moveTo(a);
+  else jump(page);
+  updateToolbar();
+}
+function setMode(m) {
+  let a = anchor();
+  mode = m;
+  paint(a);
+}
+function clearMarks() {
+  document.querySelectorAll(".drawing").forEach((el) => el.remove());
+}
+function box(el, r, cls = "") {
+  const [x, y, a, b] = r;
+  el.insertAdjacentHTML(
+    "beforeend",
+    '<div class="mark ' +
+      cls +
+      '" style="left:' +
+      x * 100 +
+      "%;top:" +
+      y * 100 +
+      "%;width:" +
+      (a - x) * 100 +
+      "%;height:" +
+      (b - y) * 100 +
+      '%"></div>',
+  );
+}
+function marks(el) {
+  for (let n of doc.notes)
+    if (n.page == el.dataset.n && n.rect && !n.resolved) box(el, n.rect);
+}
+function selectArea() {
+  selection = !selection;
+  document.body.classList.toggle("selecting", selection);
+  $("region").classList.toggle("primary", selection);
+  if (selection) {
+    area = null;
+    clearMarks();
+    toast("Drag a rectangle on either page.");
+  }
+}
+for (let v of scrolls) {
+  v.addEventListener("pointerdown", (e) => {
+    const el = e.target.closest(".paper");
+    if (!el || !selection) return;
+    if (rawMode !== "source" && v === scrolls[0])
+      return toast("Align the full scan before selecting a region.");
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    const b = el.getBoundingClientRect(),
+      x = (e.clientX - b.x) / b.width,
+      y = (e.clientY - b.y) / b.height;
+    el.onpointermove = (ev) => {
+      const a = Math.max(0, Math.min(1, (ev.clientX - b.x) / b.width)),
+        c = Math.max(0, Math.min(1, (ev.clientY - b.y) / b.height));
+      area = [Math.min(x, a), Math.min(y, c), Math.max(x, a), Math.max(y, c)];
+      clearMarks();
+      for (let p of scrolls) box(p.children[el.dataset.n - 1], area, "drawing");
+    };
+    el.onpointerup = () => {
+      el.onpointermove = null;
+      selectArea();
+      page = +el.dataset.n;
+      updateToolbar();
+      if (!area || area[2] - area[0] < 0.01 || area[3] - area[1] < 0.01) {
+        area = null;
+        return;
+      }
+      show(
+        "Selected area · page " + page,
+        '<div class="row">' +
+          btn("Add note", "note()") +
+          btn("Crop to area", "edit({action:'crop',page,rect:area})") +
+          btn("Add red annotation", "annotate()") +
+          btn("Ask assistant", "askAbout('Review this selected area.')") +
+          "</div>",
+      );
+    };
+  });
+  v.addEventListener("dblclick", (e) => {
+    if (e.target.dataset.line !== undefined)
+      correctLine(
+        +e.target.dataset.line,
+        e.target.textContent,
+        +e.target.closest(".paper").dataset.n,
+      );
+  });
+}
+function correctLine(index, before, p) {
+  show(
+    "Correct OCR · page " + p,
+    field("line", "Hidden text", before) +
+      btn(
+        "Apply to draft",
+        "edit({action:'correct',page:" +
+          p +
+          ",line:" +
+          index +
+          ",before:" +
+          JSON.stringify(before) +
+          ",text:$('line').value})",
+        "primary",
+      ),
+  );
+}
+function note(id) {
+  const item = doc.notes.find((n) => n.id === id);
+  show(
+    "Page note · " + (item?.page || page),
+    '<label>Review note<textarea id="nt" rows="5">' +
+      esc(item?.text) +
+      "</textarea></label>" +
+      btn(
+        "Save note",
+        "edit({action:'note',page,id:" +
+          JSON.stringify(id) +
+          ",rect:area,text:$('nt').value})",
+        "primary",
+      ),
+  );
+}
+function annotate() {
+  show(
+    "Visible annotation",
+    field("anno", "Red text", "") +
+      btn(
+        "Insert",
+        "edit({action:'annotate',page,rect:area||undefined,text:$('anno').value})",
+        "primary",
+      ),
+  );
+}
+async function edit(op, confirmed = false, fromChat = false) {
+  if (writing) return;
+  let risky =
+    op.action === "remove" ||
+    op.action === "stitch" ||
+    (op.end && op.end !== op.page);
+  if (
+    risky &&
+    !confirmed &&
+    !confirm(
+      "Preview this change to the draft\n" +
+        JSON.stringify(op, null, 2) +
+        "\nApply?",
+    )
+  )
+    return;
+  const old = doc.pages[page - 1]?.id;
+  modal.close();
+  writing = true;
+  updateToolbar();
+  toast("Working…", 0);
+  try {
+    doc = await api(base + "/edit", {
+      rev: doc.rev,
+      op,
+      assistant: fromChat,
+      confirmed: !!(risky || confirmed),
+    });
+    let i = doc.pages.findIndex((r) => r.id === old);
+    page = i < 0 ? Math.min(page, doc.pages.length) : i + 1;
+    paint();
+    renderSide();
+    toast(
+      op.action === "publish"
+        ? "Published and verified"
+        : op.action === "discard"
+          ? "Draft discarded"
+          : "Saved",
+    );
+  } finally {
+    writing = false;
+    updateToolbar();
+  }
+}
+function publishDraft() {
+  if (
+    confirm(
+      "Publish " +
+        doc.pages.length +
+        " pages and update the original archive if needed? Previous versions will remain available.",
+    )
+  )
+    edit({ action: "publish" });
+}
+function versions() {
+  show(
+    "Versions",
+    btn(
+      "Discard draft",
+      "if(confirm('Return to the published version?'))edit({action:'discard'})",
+    ) +
+      "<div>" +
+      doc.versions
+        .map(
+          (v, i) =>
+            '<div class="order row"><span class="flex">' +
+            esc(v.label) +
+            (i === doc.published ? " · Published" : "") +
+            (i === doc.cursor ? " · Current" : "") +
+            "<br><small>" +
+            new Date(v.when * 1000).toLocaleString() +
+            "</small></span>" +
+            btn("Restore", 'edit({action:"restore",version:' + i + "})") +
+            "</div>",
+        )
+        .reverse()
+        .join("") +
+      "</div>",
+  );
+}
+async function attach() {
+  const f = $("attachment").files[0];
+  if (!f) return;
+  const data = new FormData();
+  data.append("file", f);
+  data.append("at", $("at").value);
+  data.append("replace", $("method").value === "replace");
+  data.append("rev", doc.rev);
+  modal.close();
+  toast("Reading attachment and running OCR…", 0);
+  doc = await api(base + "/attach", data);
+  page = Number(data.get("at"));
+  paint();
+  renderSide();
+  toast("Attachment saved to draft");
+}
+function rescan() {
+  show(
+    "Attach a rescan",
+    '<label>Scan<input type="file" id="attachment" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff"></label>' +
+      select(
+        "method",
+        "Operation",
+        { insert: "Insert before", replace: "Replace one page" },
+        "insert",
+      ) +
+      field(
+        "at",
+        "Page number · " + (doc.pages.length + 1) + " appends",
+        page,
+        "number",
+      ) +
+      btn("Apply to draft", "attach()", "primary"),
+  );
+}
+function toolsMenu() {
+  show(
+    "Document tools",
+    '<div class="row">' +
+      btn("Bookmarks", "bookmarks()") +
+      btn("Versions", "versions()") +
+      btn("Attach scan", "rescan()") +
+      btn("Metadata", "metadata()") +
+      btn("Save report", "report()") +
+      btn("Red annotation", "annotate()") +
+      btn("Recheck", "edit({action:'recheck'})") +
+      '</div><h3>Page range</h3><div class="row">' +
+      field("from", "First page", page, "number") +
+      field("last", "Last page", page, "number") +
+      "</div>" +
+      select(
+        "tool",
+        "Action",
+        {
+          rotate: "Rotate",
+          move: "Move",
+          duplicate: "Duplicate",
+          remove: "Remove",
+          crop: "Crop to selected region",
+          split: "Split into left and right pages",
+          stitch: "Stitch with next page",
+          ocr: "Run OCR again",
+          restore_color: "Restore scan colors",
+          recompress: "Recompress from original",
+        },
+        "rotate",
+      ) +
+      '<div id="arg"></div>' +
+      btn("Apply to draft", "applyTool()", "primary") +
+      '<h3>Published files</h3><div class="row">' +
+      download(activeJob, "pdf", "PDF") +
+      download(activeJob, "original-archive", "Original .7z") +
+      btn("Rename", "manage('rename')") +
+      btn("Move", "manage('move_file')") +
+      btn("Trash", "manage('trash')") +
+      "</div>",
+  );
+  $("tool").onchange = () =>
+    ($("arg").innerHTML =
+      {
+        rotate: select(
+          "angle",
+          "Clockwise degrees",
+          { 90: "90°", 180: "180°", 270: "270°" },
+          90,
+        ),
+        move: field("to", "Final position", page, "number"),
+        recompress:
+          field("dpi", "Maximum DPI", 600, "number") +
+          field("quality", "JPEG quality", 92, "number") +
+          select(
+            "tone",
+            "Color",
+            { color: "Color", gray: "Grayscale" },
+            "color",
+          ),
+        crop: "<p>Draw a region on the page before choosing Crop.</p>",
+        stitch:
+          "<p>Choose a left scan followed by a matching right scan. Inspect the seam before publishing.</p>",
+      }[$("tool").value] || "");
+  $("tool").onchange();
+}
+function applyTool() {
+  const op = {
+    action: $("tool").value,
+    page: +$("from").value,
+    end: +$("last").value,
+  };
+  for (let k of ["to", "dpi", "quality", "angle"])
+    if ($(k)) op[k] = +$(k).value;
+  if ($("tone")) op.color = $("tone").value;
+  if (op.action === "crop") {
+    if (!area) return toast("Select an area first");
+    op.rect = area;
+  }
+  edit(op);
+}
+function report() {
+  const report = {
+    name: title(activeJob),
+    published: doc.published,
+    reviewing: doc.cursor,
+    checklistNeedsRefresh: doc.stale,
+    versions: doc.versions,
+    bookmarks: doc.outline,
+    findings: doc.findings.map(({ page, message, status, code }) => ({
+      page,
+      message,
+      status,
+      code,
+    })),
+    pages: doc.pages.map(
+      ({ source, number, turn, region, right, info }, i) => ({
+        page: i + 1,
+        source,
+        number,
+        turn,
+        region,
+        right,
+        kind: info.kind,
+        printed: info.folio,
+        encoding: info.encoding,
+      }),
+    ),
+  };
+  let a = document.createElement("a");
+  a.href = URL.createObjectURL(
+    new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }),
+  );
+  a.download = title(activeJob) + ".review.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}
+function metadata() {
+  show(
+    "PDF metadata",
+    ["title", "author", "subject", "keywords"]
+      .map((k) => field("meta" + k, k, doc.metadata[k]))
+      .join("") +
+      btn(
+        "Update",
+        "edit({action:'metadata',...Object.fromEntries(['title','author','subject','keywords'].map(k=>[k,$('meta'+k).value]))})",
+        "primary",
+      ),
+  );
+}
+function bookmarks() {
+  show(
+    "Bookmarks",
+    field("bm", "Add bookmark at page " + page, "") +
+      btn(
+        "Add",
+        "edit({action:'bookmark',text:$('bm').value,page})",
+        "primary",
+      ) +
+      doc.outline
+        .map(
+          ([depth, t, n], i) =>
+            '<div class="row order"><div class="flex" style="padding-left:' +
+            depth * 6 +
+            'px">' +
+            esc(t) +
+            "</div>" +
+            btn("p. " + n, "modal.close();jump(" + n + ")") +
+            btn("Edit", "changeBookmark(" + i + ")") +
+            btn(
+              "×",
+              "if(confirm('Remove bookmark?'))edit({action:'bookmark',index:" +
+                i +
+                "})",
+            ) +
+            "</div>",
+        )
+        .join(""),
+  );
+}
+function changeBookmark(index) {
+  let [, t, n] = doc.outline[index];
+  show(
+    "Edit bookmark",
+    field("bm", "Title", t) +
+      field("dest", "Page", n, "number") +
+      btn(
+        "Update",
+        "edit({action:'bookmark',index:" +
+          index +
+          ",page:+$('dest').value,text:$('bm').value})",
+      ),
+  );
+}
+function switchTab(t) {
+  tab = t;
+  document.body.classList.remove("closed");
+  renderSide();
+}
+function askAbout(t) {
+  modal.close();
+  chatText = t;
+  scope = t.includes("all unresolved") ? "document" : "page";
+  switchTab("Chat");
+  $("ask")?.focus();
+}
+function focusPage(n) {
+  jump(n);
+  if (mobile()) document.body.classList.add("closed");
+}
+function renderSide() {
+  const findings = doc.findings.filter((f) => !f.status),
+    notes = doc.notes.filter((n) => !n.resolved);
+  $("tabs").innerHTML = ["Chat", "Checklist", "Notes"]
+    .map((t) =>
+      btn(
+        t +
+          (t === "Checklist"
+            ? " " + findings.length
+            : t === "Notes"
+              ? " " + notes.length
+              : ""),
+        "switchTab('" + t + "')",
+        tab === t ? "on" : "",
+      ),
+    )
+    .join("");
+  $("compose").innerHTML = "";
+  vis("compose", false);
+  if (tab === "Checklist") {
+    $("feed").innerHTML =
+      '<div class="row">' +
+      btn("Recheck", "edit({action:'recheck'})", "soft") +
+      btn("Bookmarks", "bookmarks()") +
+      "</div><p>" +
+      (doc.stale
+        ? "Pages changed. Recheck now or let Publish update the checklist."
+        : "Checks cover the scanned pages. Unnumbered content can still be missing.") +
+      "</p>" +
+      (doc.findings.length
+        ? doc.findings
+            .map(
+              (f, i) =>
+                '<div class="card"><span class="badge ' +
+                (!f.status && f.level !== "info" ? "amber" : "") +
+                '">' +
+                esc(f.status || f.code) +
+                "</span> " +
+                btn("Page " + f.page, "focusPage(" + f.page + ")", "quiet") +
+                "<p>" +
+                esc(f.message) +
+                '</p><div class="row">' +
+                btn(
+                  "Inspect",
+                  "focusPage(" + f.page + ');setMode("OCR only")',
+                ) +
+                btn("Fix", "focusPage(" + f.page + ");toolsMenu()") +
+                btn("Ask", "investigate(" + i + ")") +
+                (f.status
+                  ? btn("Reopen", "decision(" + i + ',"")')
+                  : btn("Intentional", "decision(" + i + ',"intentional")') +
+                    btn("Dismiss", "decision(" + i + ',"dismissed")')) +
+                "</div></div>",
+            )
+            .join("")
+        : '<div class="card">No issues flagged.</div>');
+  } else if (tab === "Notes") {
+    $("feed").innerHTML =
+      btn("New note", "note()", "soft") +
+      " " +
+      btn(
+        "Investigate all",
+        "askAbout('Review all unresolved notes. Suggest fixes and identify needed rescans.')",
+      ) +
+      "<p>Notes stay with their pages when reordered.</p>" +
+      doc.notes
+        .map(
+          (n, i) =>
+            '<div class="card">' +
+            (n.page
+              ? btn("Page " + n.page, "focusPage(" + n.page + ")", "quiet")
+              : "Removed page") +
+            (n.resolved ? " · Resolved" : "") +
+            "<p>" +
+            esc(n.text) +
+            '</p><div class="row">' +
+            btn("Edit", "note(doc.notes[" + i + "].id)") +
+            btn("Ask", "askNote(" + i + ")") +
+            btn(
+              n.resolved ? "Reopen" : "Resolve",
+              'edit({action:"note",id:doc.notes[' + i + "].id})",
+            ) +
+            btn(
+              "Delete",
+              'edit({action:"note",delete:true,id:doc.notes[' + i + "].id})",
+            ) +
+            "</div></div>",
+        )
+        .join("");
+  } else {
+    let a = assistant.config;
+    $("feed").innerHTML =
+      "<b>Document assistant</b><p>" +
+      esc(
+        a.mode === "offline"
+          ? "Offline. You can still review checks, leave notes and edit pages."
+          : a.model + " · " + a.mode,
+      ) +
+      "</p>" +
+      doc.messages
+        .map(
+          (m, i) =>
+            '<div class="msg ' +
+            (m.role === "user" ? "user" : "") +
+            '">' +
+            esc(m.content) +
+            (m.operation
+              ? '<div class="card"><b>Suggested action</b><pre>' +
+                esc(JSON.stringify(m.operation, null, 2)) +
+                "</pre>" +
+                (i === doc.messages.length - 1 &&
+                !m.applied &&
+                m.revision === doc.rev
+                  ? btn("Review change", "accept(" + i + ")")
+                  : "") +
+                "</div>"
+              : "") +
+            (m.usage
+              ? "<small>" +
+                m.usage.input +
+                " in · " +
+                m.usage.output +
+                " out · ~$" +
+                m.usage.cost.toFixed(5) +
+                "</small>"
+              : "") +
+            "</div>",
+        )
+        .join("");
+    vis("compose", true);
+    if (a.mode === "offline")
+      $("compose").innerHTML = btn(
+        "Configure assistant",
+        "settings(2)",
+        "soft",
+      );
+    else
+      $("compose").innerHTML =
+        '<div class="row"><select id="scope" onchange="scope=this.value"><option value="page">Page ' +
+        page +
+        '</option><option value="document">Document</option></select>' +
+        btn("Attach scan", "rescan()") +
+        "</div>" +
+        (a.images || a.mode === "local"
+          ? check("share", "Include source preview or crop", false)
+          : "") +
+        '<textarea id="ask" placeholder="Ask about this page…" oninput="chatText=this.value">' +
+        esc(chatText) +
+        '</textarea><div class="row"><small class="flex">Edits stay in draft</small>' +
+        btn(requesting ? "Working…" : "Send ↑", "send()", "primary") +
+        "</div>";
+    if ($("scope")) $("scope").value = scope;
+    if ($("ask"))
+      $("ask").onkeydown = (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          send();
+        }
+      };
+    $("feed").scrollTop = $("feed").scrollHeight;
+  }
+}
+function decision(i, status) {
+  edit({ action: "finding", id: doc.findings[i].id, status });
+}
+function investigate(i) {
+  let f = doc.findings[i];
+  jump(f.page);
+  askAbout("Investigate this finding: " + f.message);
+}
+function askNote(i) {
+  let n = doc.notes[i];
+  if (n.page) jump(n.page);
+  area = n.rect;
+  askAbout(n.text);
+}
+async function accept(i) {
+  let m = doc.messages[i],
+    op = m.operation;
+  if (m.revision !== doc.rev)
+    return toast("This suggestion has expired. Ask again.");
+  if (["clear_logs", "clear_previews"].includes(op.action)) {
+    return cleanup(op.action === "clear_logs" ? "logs" : "previews");
+  }
+  if (["rename", "move_file", "trash"].includes(op.action)) {
+    if (confirm("Apply to both files? " + JSON.stringify(op))) {
+      await api(base + "/manage", { ...op, confirmed: true });
+      location.href = "/";
+    }
+  } else if (
+    confirm("Apply this draft change?\n" + JSON.stringify(op, null, 2))
+  ) {
+    await edit(op, true, true);
+  }
+}
+async function send() {
+  let q = chatText.trim();
+  if (requesting || !q) return;
+  requesting = true;
+  let body = {
+    rev: doc.rev,
+    message: q,
+    scope,
+    page,
+    rect: area,
+    image: !!$("share")?.checked,
+  };
+  chatText = "";
+  renderSide();
+  try {
+    doc = await api(base + "/chat", body);
+    let m = doc.messages.at(-1),
+      op = m.operation;
+    if (
+      op &&
+      [
+        "rotate",
+        "correct",
+        "annotate",
+        "crop",
+        "ocr",
+        "bookmark",
+        "restore_color",
+      ].includes(op.action) &&
+      (op.page === body.page ||
+        Number(q.match(/\bpage\s+(\d+)\b/i)?.[1]) === op.page) &&
+      (!op.end || op.end === op.page) &&
+      /^(please )?(rotate|correct|annotate|crop|fix|restore|add|rerun)\b/i.test(
+        q,
+      ) &&
+      !q.includes("?") &&
+      op.index == null
+    ) {
+      await edit(op, false, true);
+      if (op.page !== page) jump(op.page);
+    }
+  } catch (e) {
+    chatText = q;
+    throw e;
+  } finally {
+    requesting = false;
+    renderSide();
+  }
+}
+async function bootReview() {
+  await ready;
+  activeJob = await api(jobURL);
+  $("title").textContent = title(activeJob);
+  if (activeJob.state !== "completed") {
+    const first = activeJob.completed_page_numbers?.[0] || 1;
+    $("revision").textContent = "In progress";
+    $("publish").disabled = true;
+    $("srcPages").innerHTML =
+      '<img width="100%" src="' + jobURL + "/pages/" + first + '/source.png">';
+    const r = await api(jobURL + "/pages/" + first);
+    $("outPages").innerHTML = textSVG(r.lines, ...r.size_pt);
+    $("feed").innerHTML =
+      "<b>" +
+      esc(activeJob.stage) +
+      "</b><p>Preview of page " +
+      first +
+      ". Full review opens after verification.</p>";
+    document
+      .querySelectorAll("main button")
+      .forEach((b) => (b.disabled = true));
+    if (!terminal(activeJob)) setTimeout(() => location.reload(), 6000);
+    return;
+  }
+  doc = await api(base);
+  if (sessionStorage.getItem("closed") === "1" || mobile())
+    document.body.classList.add("closed");
+  if (!mobile()) width(Number(localStorage.getItem("sidebar")) || 352);
+  page = Math.min(
+    doc.pages.length,
+    Number(sessionStorage.getItem("p" + key)) || 1,
+  );
+  if (location.search.includes("check"))
+    page = doc.findings.find((f) => !f.status)?.page || page;
+  tab =
+    doc.findings.some((f) => !f.status) || assistant.config.mode === "offline"
+      ? "Checklist"
+      : "Chat";
+  paint();
+  renderSide();
+  let delay;
+  new ResizeObserver(() => {
+    clearTimeout(delay);
+    delay = setTimeout(() => {
+      if (view()?.children.length) {
+        let a = anchor();
+        paint(a);
+      }
+    }, 180);
+  }).observe(document.querySelector(".pair"));
+}
+bootReview();

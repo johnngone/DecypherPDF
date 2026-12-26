@@ -1,0 +1,34 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScribeMaster</title>
+{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css"><script defer src="/static/app.js"></script><script defer src="/static/review.js"></script></head>
+<body data-job="{{ job.id }}">
+{% include 'header.html' %}
+<main class="review">
+<div class="toolbar row">
+<a href="/" aria-label="Back to history"><i data-icon="back"></i></a>
+<strong class="flex clip" id="title">Opening document…</strong>
+<span class="badge" id="revision"></span>
+<button id="undo" title="Undo" onclick="edit({action:'undo'})"><i data-icon="undo"></i></button>
+<button id="redo" title="Redo" onclick="edit({action:'redo'})"><i data-icon="redo"></i></button>
+<button class="desktop" onclick="versions()">Versions</button>
+<button class="primary" id="publish" onclick="publishDraft()">Publish</button>
+<button onclick="panel()" title="Toggle sidebar"><i data-icon="panel"></i></button></div>
+<div class="stage">
+<section class="viewer">
+<div class="tools row">
+<button onclick="jump(page-1)" aria-label="Previous page">‹</button><input id="number" aria-label="Page" onchange="jump(Number(this.value))"><span id="total"></span><button onclick="jump(page+1)" aria-label="Next page">›</button>
+<button onclick="scale(-.25)">−</button><button id="zoom" onclick="scale(0)">Fit width</button><button onclick="scale(.25)">+</button>
+<button class="mobile" onclick="document.body.classList.toggle('sourceOnly')">Compare</button>
+<button class="desktop" onclick="edit({action:'rotate',page,angle:90})">↻ Rotate</button>
+<button id="region" onclick="selectArea()">Select area</button>
+<button onclick="note()">+ Note</button>
+<button onclick="toolsMenu()">Tools ▾</button>
+</div>
+<div class="pair">
+<div class="pane original"><div class="label row"><b>Original</b><small class="clip flex" id="sourceName"></small><button id="raw" class="quiet" onclick="toggleRaw()">Full scan</button></div><div class="pages" id="srcPages"></div></div>
+<div class="pane processed"><div class="label row"><b class="flex">Output</b><div class="segment" id="mode"></div></div><div class="pages" id="outPages"></div></div>
+</div>
+<footer id="detail"></footer>
+</section>
+<div id="grip" role="separator" aria-label="Sidebar width" aria-orientation="vertical" tabindex="0"></div>
+<aside class="side"><nav id="tabs"></nav><div id="feed"></div><div id="compose"></div></aside>
+</div></main></body></html>

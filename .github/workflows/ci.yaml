@@ -1,0 +1,164 @@
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Plan checks
+        id: plan
+        run: python tools/ci_plan.py
+  test:
+    name: Application checks
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+      - run: python -m pip install -r requirements/cpu.txt -r requirements/test.txt
+      - run: python -m pip install --no-deps -e .
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopenjp2-tools p7zip-full
+      - run: python tools/privacy_check.py
+      - run: ruff check src/folderocr tests tools --exclude src/folderocr/vendor
+      - uses: actions/cache@v4
+        with:
+          path: .models
+          key: models-${{ hashFiles('src/folderocr/models/manifest.json') }}
+      - run: python tools/prepare_models.py
+      - run: python -m pytest -q --basetemp artifacts/pytest
+      - name: Desktop and mobile browser checks
+        env:
+          OCR_BROWSER: /usr/bin/google-chrome
+        run: python tools/browser_check.py
+  container:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to replace a published version
+        if: inputs.publish
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          if docker manifest inspect "ghcr.io/johnngone/scribemaster:$VERSION" >/dev/null 2>&1; then
+            echo 'This version already exists; increment the version.' >&2
+            exit 1
+          fi
+      - uses: docker/metadata-action@v5
+        if: inputs.publish
+        id: meta
+        with:
+          images: ghcr.io/johnngone/scribemaster
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+            type=raw,value=latest
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: scribemaster:test
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+          provenance: false
+          cache-from: |
+            type=registry,ref=ghcr.io/johnngone/scribemaster:buildcache
+            type=gha
+      - name: CPU container smoke test
+        run: |
+          mkdir -p folders/{input,output,originals,data}
+          chmod 777 folders/{input,output,originals,data}
+          docker run -d --name ocr -p 8080:8080 -v "$PWD/folders/input:/input" -v "$PWD/folders/output:/output" -v "$PWD/folders/originals:/originals" -v "$PWD/folders/data:/data" scribemaster:test
+          python tools/container_check.py
+      - name: Require application checks to pass
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/wait_for_checks.py
+      - name: Publish tested image
+        if: inputs.publish
+        uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+          provenance: mode=min
+          sbom: true
+      - name: Publish release assets
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir release
+          cp compose.yaml unraid/scribemaster.xml release/
+          printf 'ghcr.io/johnngone/scribemaster@%s\n' "$DIGEST" > release/image-digest.txt
+          cd release
+          sha256sum compose.yaml scribemaster.xml image-digest.txt > SHA256SUMS
+          cd ..
+          gh release create "$TAG" release/* --title "$TAG" --generate-notes --notes-file RELEASE_NOTES.md
+      - name: Update build cache
+        if: inputs.publish
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=cacheonly
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+          provenance: false
+          cache-to: type=registry,ref=ghcr.io/johnngone/scribemaster:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+      - if: always()
+        run: docker logs ocr || true
