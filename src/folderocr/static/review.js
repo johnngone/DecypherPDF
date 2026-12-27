@@ -152,10 +152,21 @@ function moveTo(a) {
     v.scrollTop = el.offsetTop + el.offsetHeight * a.ry - a.y;
   }
 }
+let zoomTimer;
 function scale(d, x, y) {
   let a = anchor(x, y);
   zoom = d ? Math.min(5, Math.max(0.5, zoom + d)) : 1;
-  paint(a);
+  for (const pane of scrolls) {
+    pane.classList.toggle("zoomed", zoom > 1);
+    for (const sheet of pane.children) sheet.style.width = zoom * 94 + "%";
+  }
+  moveTo(a);
+  updateToolbar();
+  clearTimeout(zoomTimer);
+  zoomTimer = setTimeout(() => {
+    for (const pane of scrolls)
+      sharpen(pane.children[page - 1]?.querySelector("img"));
+  }, 220);
 }
 function textSVG(data, w, h) {
   let svg =
@@ -192,13 +203,36 @@ function textSVG(data, w, h) {
   }
   return svg + "</svg>";
 }
-function imageUrl(n, kind, el) {
-  let w = doc.pages[n - 1].size[0],
-    dpi = Math.max(
-      96,
-      Math.min(400, Math.ceil((72 * el.clientWidth * devicePixelRatio) / w)),
-    );
-  return base + "/pages/" + n + "/" + kind + "?rev=" + doc.rev + "&dpi=" + dpi;
+function imageUrl(n, kind, dpi) {
+  return (
+    base +
+    "/pages/" +
+    n +
+    "/" +
+    kind +
+    "?rev=" +
+    doc.rev +
+    "&dpi=" +
+    dpi +
+    "&jpeg=true"
+  );
+}
+function sharpen(image) {
+  if (!image?.isConnected || !image.naturalWidth) return;
+  const sheet = image.closest(".paper");
+  const n = Number(sheet.dataset.n);
+  if (n !== page) return;
+  const requested =
+    (72 * sheet.clientWidth * devicePixelRatio) / doc.pages[n - 1].size[0];
+  const dpi = Math.min(320, Math.ceil(requested / 64) * 64);
+  if (dpi <= Number(image.dataset.dpi)) return;
+  image.dataset.dpi = dpi;
+  const detail = new Image();
+  detail.onload = () => {
+    if (image.isConnected && Number(image.dataset.dpi) === dpi)
+      image.src = detail.src;
+  };
+  detail.src = imageUrl(n, image.dataset.kind, dpi);
 }
 async function loadSheet(el) {
   if (el.dataset.loaded) return;
@@ -210,11 +244,14 @@ async function loadSheet(el) {
   if (src || m !== "OCR only") {
     let im = new Image();
     im.alt = src ? "Source page " + n : "Output page " + n;
-    im.src = imageUrl(
-      n,
-      src ? (rawMode === "right" && !r.right ? "raw" : rawMode) : "output",
-      el,
-    );
+    im.dataset.kind = src
+      ? rawMode === "right" && !r.right
+        ? "raw"
+        : rawMode
+      : "output";
+    im.dataset.dpi = 96;
+    im.addEventListener("load", () => sharpen(im), { once: true });
+    im.src = imageUrl(n, im.dataset.kind, 96);
     if (src && rawMode !== "source") {
       im.style.objectFit = "contain";
     } else if (src) {
@@ -255,6 +292,7 @@ function paint(a) {
     { rootMargin: "500px" },
   );
   for (let v of scrolls) {
+    v.classList.toggle("zoomed", zoom > 1);
     v.innerHTML = doc.pages
       .map(
         (r, i) =>
@@ -352,13 +390,69 @@ for (let v of scrolls) {
       );
     };
   });
+  v.addEventListener("pointerdown", (event) => {
+    if (
+      selection ||
+      zoom <= 1 ||
+      event.button !== 0 ||
+      !event.target.closest(".paper")
+    )
+      return;
+    const { clientX: x, clientY: y, pointerId } = event;
+    const left = v.scrollLeft,
+      top = v.scrollTop;
+    function drag(move) {
+      if (!v.hasPointerCapture(pointerId)) {
+        if (Math.hypot(move.clientX - x, move.clientY - y) < 5) return;
+        v.setPointerCapture(pointerId);
+        v.classList.add("panning");
+      }
+      v.scrollLeft = left + x - move.clientX;
+      v.scrollTop = top + y - move.clientY;
+    }
+    function stop() {
+      v.classList.remove("panning");
+      v.removeEventListener("pointermove", drag);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+    }
+    v.addEventListener("pointermove", drag);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+  });
   v.addEventListener("dblclick", (e) => {
-    if (e.target.dataset.line !== undefined)
-      correctLine(
-        +e.target.dataset.line,
-        e.target.textContent,
-        +e.target.closest(".paper").dataset.n,
-      );
+    const sheet = e.target.closest(".paper");
+    if (!sheet || selection || (v === scrolls[0] && rawMode !== "source"))
+      return;
+    const n = Number(sheet.dataset.n);
+    if (e.target.dataset.line !== undefined) {
+      correctLine(+e.target.dataset.line, e.target.textContent, n);
+      return;
+    }
+    const bounds = sheet.getBoundingClientRect();
+    const x = Math.min(0.95, (e.clientX - bounds.left) / bounds.width);
+    const y = Math.min(0.96, (e.clientY - bounds.top) / bounds.height);
+    const rect = [x, y, Math.min(0.995, x + 0.6), Math.min(0.995, y + 0.03)];
+    show(
+      "Add text · page " + n,
+      field("newText", "Text", "") +
+        select(
+          "textLayer",
+          "Text layer",
+          { ocr: "Hidden searchable text", visible: "Visible PDF text" },
+          mode === "PDF" ? "visible" : "ocr",
+        ) +
+        btn(
+          "Apply to draft",
+          "edit({action:'add_text',page:" +
+            n +
+            ",rect:" +
+            JSON.stringify(rect) +
+            ",text:$('newText').value,visible:$('textLayer').value==='visible'})",
+          "primary",
+        ),
+    );
+    $("newText").focus();
   });
 }
 function correctLine(index, before, p) {
@@ -421,6 +515,11 @@ async function edit(op, confirmed = false, fromChat = false) {
     )
   )
     return;
+  let position;
+  if (["add_text", "correct"].includes(op.action)) {
+    page = op.page;
+    position = anchor();
+  }
   const old = doc.pages[page - 1]?.id;
   modal.close();
   writing = true;
@@ -435,7 +534,7 @@ async function edit(op, confirmed = false, fromChat = false) {
     });
     let i = doc.pages.findIndex((r) => r.id === old);
     page = i < 0 ? Math.min(page, doc.pages.length) : i + 1;
-    paint();
+    paint(position);
     renderSide();
     toast(
       op.action === "publish"
@@ -1000,8 +1099,7 @@ async function bootReview() {
     clearTimeout(delay);
     delay = setTimeout(() => {
       if (view()?.children.length) {
-        let a = anchor();
-        paint(a);
+        for (const pane of scrolls) sharpen(pane.children[page - 1]?.querySelector("img"));
       }
     }, 180);
   }).observe(document.querySelector(".pair"));

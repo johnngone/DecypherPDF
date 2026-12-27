@@ -46,7 +46,7 @@ def create_app(paths: Paths | None = None, background=True):
         yield
         service.stop()
 
-    app = FastAPI(title="ScribeMaster", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="decypherPDF", version="0.1.0", lifespan=lifespan)
     app.state.service = service
     app.mount("/static", StaticFiles(directory=PACKAGE / "static"), name="static")
     templates = Jinja2Templates(directory=PACKAGE / "templates")
@@ -513,7 +513,7 @@ def create_app(paths: Paths | None = None, background=True):
         return JSONResponse(
             service.db.export_config(),
             headers={
-                "Content-Disposition": 'attachment; filename="scribemaster-config.json"'
+                "Content-Disposition": 'attachment; filename="decypher-pdf-config.json"'
             },
         )
 

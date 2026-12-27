@@ -76,7 +76,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          if docker manifest inspect "ghcr.io/johnngone/scribemaster:$VERSION" >/dev/null 2>&1; then
+          if docker manifest inspect "ghcr.io/johnngone/decypher-pdf:$VERSION" >/dev/null 2>&1; then
             echo 'This version already exists; increment the version.' >&2
             exit 1
           fi
@@ -84,7 +84,7 @@ jobs:
         if: inputs.publish
         id: meta
         with:
-          images: ghcr.io/johnngone/scribemaster
+          images: ghcr.io/johnngone/decypher-pdf
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -96,20 +96,20 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: scribemaster:test
+          tags: decypher-pdf:test
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ needs.plan.outputs.version }}
             REVISION=${{ github.sha }}
           provenance: false
           cache-from: |
-            type=registry,ref=ghcr.io/johnngone/scribemaster:buildcache
+            type=registry,ref=ghcr.io/johnngone/decypher-pdf:buildcache
             type=gha
       - name: CPU container smoke test
         run: |
           mkdir -p folders/{input,output,originals,data}
           chmod 777 folders/{input,output,originals,data}
-          docker run -d --name ocr -p 8080:8080 -v "$PWD/folders/input:/input" -v "$PWD/folders/output:/output" -v "$PWD/folders/originals:/originals" -v "$PWD/folders/data:/data" scribemaster:test
+          docker run -d --name ocr -p 8080:8080 -v "$PWD/folders/input:/input" -v "$PWD/folders/output:/output" -v "$PWD/folders/originals:/originals" -v "$PWD/folders/data:/data" decypher-pdf:test
           python tools/container_check.py
       - name: Require application checks to pass
         timeout-minutes: 20
@@ -139,10 +139,10 @@ jobs:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           mkdir release
-          cp compose.yaml unraid/scribemaster.xml release/
-          printf 'ghcr.io/johnngone/scribemaster@%s\n' "$DIGEST" > release/image-digest.txt
+          cp compose.yaml unraid/decypher-pdf.xml release/
+          printf 'ghcr.io/johnngone/decypher-pdf@%s\n' "$DIGEST" > release/image-digest.txt
           cd release
-          sha256sum compose.yaml scribemaster.xml image-digest.txt > SHA256SUMS
+          sha256sum compose.yaml decypher-pdf.xml image-digest.txt > SHA256SUMS
           cd ..
           gh release create "$TAG" release/* --title "$TAG" --generate-notes --notes-file RELEASE_NOTES.md
       - name: Update build cache
@@ -159,6 +159,6 @@ jobs:
             VERSION=${{ needs.plan.outputs.version }}
             REVISION=${{ github.sha }}
           provenance: false
-          cache-to: type=registry,ref=ghcr.io/johnngone/scribemaster:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+          cache-to: type=registry,ref=ghcr.io/johnngone/decypher-pdf:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
       - if: always()
         run: docker logs ocr || true

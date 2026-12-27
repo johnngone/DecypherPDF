@@ -1,3 +1,3 @@
-# ScribeMaster artwork
+# decypherPDF artwork
 
-The source is `logo-source.svg`. It combines a quill and an S-shaped stroke. Run `python tools/prepare_branding.py` with Playwright Chromium installed or `OCR_BROWSER` configured to regenerate the website icons, manifest and cache identifiers.
+The source is the supplied `DecypherPDF-icon.svg`. Run `python tools/prepare_branding.py` to regenerate the deployed icons and manifest.

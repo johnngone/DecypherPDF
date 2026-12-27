@@ -290,7 +290,7 @@ async function settings(tab = 0) {
       field("cap", "Budget / document", a.per_job, "number") +
       field("month", "Monthly budget", a.monthly, "number") +
       "</div><p>Rates are examples. Enter your own provider rates for budget estimates.</p>" +
-      btn("Test saved connection", "testAI()", "soft") +
+      btn("Test connection", "testAI()", "soft") +
       '<div id="models"></div></div>',
     select(
       "device",
@@ -327,7 +327,7 @@ async function settings(tab = 0) {
         "number",
       ) +
       field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
-    "<b>ScribeMaster · 0.1.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
+    "<b>decypherPDF · 0.1.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
       field("pass", "Set or change application password", "", "password") +
       (assistant.password
         ? check("removePass", "Remove password", false) +
@@ -380,13 +380,36 @@ function preset(i) {
   $("rateOut").value = [0, 0.5, 1.2, 0.5][i];
 }
 async function testAI() {
-  const all = await api("/api/v1/models");
-  $("models").innerHTML = select(
-    "available",
-    "Available models",
-    Object.fromEntries(all.map((k) => [k, k])),
-    $("model").value,
-  );
+  $("models").textContent = "Testing connection…";
+  const payload = {
+    config: {
+      ...assistant.config,
+      mode: $("provider").value,
+      url: $("endpoint").value.trim(),
+      model: $("model").value.trim(),
+    },
+  };
+  const key = $("key").value.trim();
+  if (key || $("removeKey").checked)
+    payload.key = $("removeKey").checked ? "" : key;
+  let result;
+  try {
+    result = await api("/api/v1/models/test", payload);
+  } catch (error) {
+    $("models").textContent = error.message;
+    return;
+  }
+  const all = result.models;
+  $("models").innerHTML =
+    "<p>" +
+    esc(result.message) +
+    "</p>" +
+    select(
+      "available",
+      "Available models",
+      Object.fromEntries(all.map((k) => [k, k])),
+      $("model").value,
+    );
   $("available").onchange = () => ($("model").value = $("available").value);
 }
 const folderUrl = (id) =>
@@ -552,11 +575,15 @@ function orderList() {
         '"><span class="flex clip">' +
         esc(f.name) +
         "</span>" +
-        btn("↑", "swap(" + i + ",-1)") +
-        btn("↓", "swap(" + i + ",1)") +
+        '<button type="button" class="order-grip" data-index="' +
+        i +
+        '" aria-label="Reorder ' +
+        esc(f.name) +
+        '" title="Drag to reorder or use the arrow keys">⠿</button>' +
         "</div>",
     )
     .join("");
+  bindOrderGrips();
   order.forEach(async (f, i) => {
     const e = $("preview" + i),
       fd = new FormData();
@@ -575,10 +602,41 @@ function orderList() {
     }
   });
 }
-function swap(i, d) {
-  if (order[i + d]) {
-    [order[i], order[i + d]] = [order[i + d], order[i]];
-    orderList();
+function moveUpload(from, to) {
+  if (from === to || !order[to]) return;
+  order.splice(to, 0, order.splice(from, 1)[0]);
+  orderList();
+  $("order").querySelectorAll(".order-grip")[to].focus();
+}
+function bindOrderGrips() {
+  const list = $("order");
+  for (const grip of list.querySelectorAll(".order-grip")) {
+    const from = Number(grip.dataset.index);
+    grip.onkeydown = (event) => {
+      if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      moveUpload(from, from + (event.key === "ArrowUp" ? -1 : 1));
+    };
+    grip.onpointerdown = (event) => {
+      if (event.button !== 0) return;
+      grip.setPointerCapture(event.pointerId);
+      let to = from;
+      grip.onpointermove = (move) => {
+        const target = document
+          .elementFromPoint(move.clientX, move.clientY)
+          ?.closest(".order");
+        if (!target || target.parentElement !== list) return;
+        list.children[to].classList.remove("drop-target");
+        to = Array.prototype.indexOf.call(list.children, target);
+        target.classList.add("drop-target");
+      };
+      grip.onpointerup = () => moveUpload(from, to);
+      grip.onlostpointercapture = () => {
+        list.querySelector(".drop-target")?.classList.remove("drop-target");
+        grip.onpointermove = null;
+        grip.onpointerup = null;
+      };
+    };
   }
 }
 async function upload(group) {

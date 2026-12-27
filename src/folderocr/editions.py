@@ -455,6 +455,22 @@ def transform(paths, root, state, job, row, op, other=None):
         reocr(paths, job, old, row["index"], target)
         with fitz.open(old) as doc:
             row["turn"] = (row["turn"] - doc[row["index"]].rotation) % 360
+    elif action == "add_text":
+        text = str(op.get("text", "")).strip()
+        if not text or len(text) > 500 or "\n" in text or "\r" in text:
+            raise ValueError("Enter one line of text, up to 500 characters.")
+        with fitz.open(old) as src, fitz.open() as doc:
+            doc.insert_pdf(src, from_page=row["index"], to_page=row["index"])
+            page = doc[0]
+            page.set_rotation(row["turn"])
+            box = rect(page, op["rect"])
+            corners = (box.tl, box.tr, box.br, box.bl)
+            quad = [list(point * page.derotation_matrix) for point in corners]
+            add_text(
+                page, [{"text": text, "quad": quad}], invisible=not op.get("visible")
+            )
+            doc.subset_fonts()
+            doc.save(target, deflate=True, garbage=4)
     elif action == "correct":
         with fitz.open(old) as doc:
             lines = [
@@ -656,7 +672,15 @@ def edit(paths, root, state, job, op):
         if i + 1 >= len(rows):
             raise ValueError("Select the first of two plates")
         transform(paths, root, state, job, r, op, rows.pop(i + 1))
-    elif name in ("crop", "recompress", "restore_color", "ocr", "correct", "annotate"):
+    elif name in (
+        "crop",
+        "recompress",
+        "restore_color",
+        "ocr",
+        "correct",
+        "annotate",
+        "add_text",
+    ):
         for row in rows[i:j]:
             transform(paths, root, state, job, row, op)
     else:
@@ -860,7 +884,7 @@ def publish(paths, root, state, job, db):
         sha256(pdf) != job["published_hashes"]["pdf"]
         or sha256(archive) != job["archive_hash"]
     ):
-        raise ValueError("Outputs changed outside ScribeMaster")
+        raise ValueError("Outputs changed outside decypherPDF")
     base = root / "base.pdf"
     if not base.exists():
         verified_copy(pdf, base, job["published_hashes"]["pdf"])
@@ -926,7 +950,7 @@ def relocate(paths, db, job, name, subfolder, trash=False, restore=False):
         sha256(old[0]) != job["published_hashes"]["pdf"]
         or sha256(old[1]) != job["archive_hash"]
     ):
-        raise ValueError("File modified outside ScribeMaster")
+        raise ValueError("File modified outside decypherPDF")
     changed = []
     try:
         for a, b in zip(old, dest):

@@ -1,4 +1,4 @@
-"""ScribeMaster's document API. State transitions are revision-checked on the server."""
+"""decypherPDF's document API. State transitions are revision-checked on the server."""
 
 import hmac
 import json
@@ -52,7 +52,7 @@ def install(app, service, get_job, original, lock):
     @app.get("/login")
     def login_page():
         return HTMLResponse(
-            '<title>ScribeMaster</title><form method=post style="margin:18vh auto;width:310px;font:16px system-ui"><h1>ScribeMaster</h1><input style="padding:12px" type=password name=password autofocus required> <button style="padding:12px">Sign in</button></form>'
+            '<title>decypherPDF</title><form method=post style="margin:18vh auto;width:310px;font:16px system-ui"><h1>decypherPDF</h1><input style="padding:12px" type=password name=password autofocus required> <button style="padding:12px">Sign in</button></form>'
         )
 
     @app.post("/login")
@@ -95,6 +95,30 @@ def install(app, service, get_job, original, lock):
         if a["config"]["mode"] == "offline":
             raise ValueError("Offline mode")
         return [i["id"] for i in ai.request(a, "models").get("data", [])]
+
+    @app.post(PREFIX + "/models/test")
+    def test_connection(value: ai.Setup):
+        candidate = ai.connection(paths, value)
+        config = value.config
+        if config.mode == "offline":
+            raise ValueError("Select Local or Cloud first")
+        models = [row["id"] for row in ai.request(candidate, "models").get("data", [])]
+        if models and config.model not in models:
+            return {
+                "models": models,
+                "message": "Connected. Choose an available model.",
+            }
+        payload = dict(
+            model=config.model, messages=[dict(role="user", content="Reply OK.")]
+        )
+        host = ai.urlsplit(config.url).hostname
+        payload[
+            "max_completion_tokens" if host == "api.openai.com" else "max_tokens"
+        ] = 32
+        if host == "api.deepseek.com":
+            payload["thinking"] = {"type": "disabled"}
+        ai.request(candidate, "chat/completions", payload)
+        return {"models": models, "message": "Connection and model verified."}
 
     @app.get(PREFIX + "/folders")
     def folders(mount: str, sub: str = "", test: bool = False):
@@ -189,7 +213,12 @@ def install(app, service, get_job, original, lock):
 
     @app.get(DOC + "/pages/{page}/{kind}")
     def render(
-        job_id: str, page: int, kind: str, dpi: int = 125, rev: int | None = None
+        job_id: str,
+        page: int,
+        kind: str,
+        dpi: int = 125,
+        rev: int | None = None,
+        jpeg: bool = False,
     ):
         with lock:
             root, job, state = opened(job_id, rev)
@@ -215,8 +244,10 @@ def install(app, service, get_job, original, lock):
                     int(72 * (22e6 / max(1, p.rect.width * p.rect.height)) ** 0.5),
                 )
                 return Response(
-                    p.get_pixmap(dpi=max(1, dpi), alpha=False).tobytes("png"),
-                    media_type="image/png",
+                    p.get_pixmap(dpi=max(1, dpi), alpha=False).tobytes(
+                        "jpeg" if jpeg else "png", jpg_quality=88
+                    ),
+                    media_type="image/jpeg" if jpeg else "image/png",
                     headers={"Cache-Control": "private, max-age=300"},
                 )
 

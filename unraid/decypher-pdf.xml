@@ -1,14 +1,14 @@
 <?xml version="1.0"?>
 <Container version="2">
-  <Name>ScribeMaster</Name>
-  <Repository>ghcr.io/johnngone/scribemaster:0.1.0</Repository>
-  <Registry>https://ghcr.io/johnngone/scribemaster</Registry>
+  <Name>decypher-pdf</Name>
+  <Repository>ghcr.io/johnngone/decypher-pdf:0.1.0</Repository>
+  <Registry>https://ghcr.io/johnngone/decypher-pdf</Registry>
   <Network>bridge</Network><Privileged>false</Privileged>
-  <Support>https://github.com/johnngone/ScribeMaster/issues</Support>
-  <Icon>https://raw.githubusercontent.com/johnngone/ScribeMaster/main/src/folderocr/static/icon-192.png</Icon>
-  <Project>https://github.com/johnngone/ScribeMaster</Project>
+  <Support>https://github.com/johnngone/DecypherPDF/issues</Support>
+  <Icon>https://raw.githubusercontent.com/johnngone/DecypherPDF/main/src/folderocr/static/icon-192.png</Icon>
+  <Project>https://github.com/johnngone/DecypherPDF</Project>
   <Overview>Local watched-folder OCR with searchable PDFs, verified original archiving, image processing and a lightweight dashboard. CPU works by default. GPU exposure requires the NVIDIA Driver plugin and --runtime=nvidia in Extra Parameters; select processing in the dashboard. Start with copies in test folders.</Overview>
-  <Category>Productivity: Tools:</Category><WebUI>http://[IP]:[PORT:8080]</WebUI><TemplateURL>https://raw.githubusercontent.com/johnngone/ScribeMaster/main/unraid/scribemaster.xml</TemplateURL>
+  <Category>Productivity: Tools:</Category><WebUI>http://[IP]:[PORT:8080]</WebUI><TemplateURL>https://raw.githubusercontent.com/johnngone/DecypherPDF/main/unraid/decypher-pdf.xml</TemplateURL>
   <Config Name="Dashboard" Target="8080" Default="18081" Mode="tcp" Description="Dashboard port" Type="Port" Display="always" Required="true" Mask="false">8080</Config>
   <Config Name="Input" Target="/input" Default="" Mode="rw" Description="Select input folder" Type="Path" Display="always" Required="true" Mask="false"/>
   <Config Name="OCR output" Target="/output" Default="" Mode="rw" Description="Select searchable PDF folder" Type="Path" Display="always" Required="true" Mask="false"/>

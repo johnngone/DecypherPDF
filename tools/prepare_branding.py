@@ -15,12 +15,12 @@ from playwright.sync_api import sync_playwright
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    source = root / "assets/branding/logo-source.svg"
+    source = root / "assets/branding/DecypherPDF-icon.svg"
     target = root / "src/folderocr/static"
     ns = "http://www.w3.org/2000/svg"
     ET.register_namespace("", ns)
     svg = ET.fromstring(source.read_text(encoding="utf-8"))
-    tags = {"svg", "title", "g", "path", "rect"}
+    tags = {"svg", "title", "desc", "g", "path", "rect"}
     attrs = {
         "width",
         "height",
@@ -29,6 +29,7 @@ def main():
         "aria-labelledby",
         "id",
         "fill",
+        "fill-rule",
         "transform",
         "d",
         "x",
@@ -89,8 +90,8 @@ def main():
     (target / "site.webmanifest").write_text(
         json.dumps(
             {
-                "name": "ScribeMaster",
-                "short_name": "ScribeMaster",
+                "name": "decypherPDF",
+                "short_name": "decypherPDF",
                 "start_url": "/",
                 "display": "standalone",
                 "background_color": "#ffffff",
@@ -114,7 +115,7 @@ def main():
     for name in ("header.html", "icons.html"):
         template = root / "src/folderocr/templates" / name
         markup = re.sub(
-            r'(/static/(?:logo\.svg|favicon\.ico|favicon-\d+x\d+\.png|apple-touch-icon\.png|site\.webmanifest))(?:\?v=[a-f0-9]+)?',
+            r"(/static/(?:icon-192\.png|icon-512\.png|logo\.svg|favicon\.ico|favicon-\d+x\d+\.png|apple-touch-icon\.png|site\.webmanifest))(?:\?v=[a-f0-9]+)?",
             lambda match: f"{match.group(1)}?v={version}",
             template.read_text(encoding="utf-8"),
         )

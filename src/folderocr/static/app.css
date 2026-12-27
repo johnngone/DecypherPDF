@@ -892,3 +892,21 @@ dialog #toast {
     padding: 10px;
   }
 }
+
+.order-grip {
+  cursor: grab;
+  touch-action: none;
+}
+.order.drop-target {
+  outline: 2px solid #f96302;
+}
+.pages.zoomed .paper {
+  margin-inline: 12px;
+  cursor: grab;
+}
+.pages.panning .paper {
+  cursor: grabbing;
+}
+.brand {
+  color: white;
+}

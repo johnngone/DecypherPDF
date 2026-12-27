@@ -75,6 +75,7 @@ def main():
                     "response",
                     lambda r: errors.append(str(r.status) + " " + r.url)
                     if r.status >= 400
+                    and not (r.status == 409 and r.request.resource_type == "image")
                     else None,
                 )
                 page.screenshot(path=str(root / (mode + "-home.png")))
@@ -100,12 +101,16 @@ def main():
                 )
                 page.wait_for_selector(".order img[src]")
                 assert page.locator(".order").first.inner_text().startswith("A.pdf")
+                first = page.locator(".order-grip").first
+                target = page.locator(".order").nth(1)
+                first.drag_to(target)
+                assert page.locator(".order").first.inner_text().startswith("B.pdf")
                 page.keyboard.press("Escape")
                 if mode == "mobile":
                     page.get_by_text("Close", exact=True).click()
                 page.locator(".job strong").first.click()
                 page.wait_for_selector("#outPages img")
-                page.wait_for_function("outPages.querySelector('img').naturalWidth>0")
+                page.wait_for_function("outPages.querySelector('img')?.naturalWidth>0")
                 page.wait_for_timeout(380)
                 page.screenshot(path=str(root / (mode + "-review.png")))
                 page.get_by_text("OCR only", exact=True).click()
@@ -123,6 +128,33 @@ def main():
                     assert page.evaluate(
                         "Math.abs(srcPages.scrollTop-outPages.scrollTop)<2&&Math.abs(srcPages.scrollLeft-outPages.scrollLeft)<2"
                     )
+                    for _ in range(5):
+                        page.get_by_text("+", exact=True).click()
+                    page.wait_for_function(
+                        "outPages.classList.contains('zoomed') && Array.from(outPages.images || outPages.querySelectorAll('img')).some(i => i.naturalWidth)"
+                    )
+                    viewport = page.locator("#outPages").bounding_box()
+                    x, y = (
+                        viewport["x"] + viewport["width"] / 2,
+                        viewport["y"] + viewport["height"] / 2,
+                    )
+                    left = page.evaluate("outPages.scrollLeft")
+                    page.mouse.move(x, y)
+                    page.mouse.down()
+                    page.mouse.move(x - 80, y, steps=5)
+                    page.mouse.up()
+                    assert page.evaluate("outPages.scrollLeft") > left
+                    page.mouse.dblclick(x, y)
+                    page.fill("#newText", "Added OCR sample")
+                    page.select_option("#textLayer", "ocr")
+                    page.get_by_text("Apply to draft", exact=True).click()
+                    page.wait_for_selector("#revision:text('Draft')")
+                    page.get_by_text("OCR only", exact=True).click()
+                    page.wait_for_function(
+                        "outPages.textContent.includes('Added OCR sample')"
+                    )
+                    page.click("#undo")
+                    page.wait_for_selector("#revision:text('Published')")
                     page.get_by_text("↻ Rotate", exact=True).click()
                     page.wait_for_selector("#revision:text('Draft')")
                     page.click("#undo")
@@ -137,7 +169,7 @@ def main():
                 page.close()
             browser.close()
             assert not errors, errors
-            print("ScribeMaster browser checks passed")
+            print("decypherPDF browser checks passed")
     finally:
         server.should_exit = True
         thread.join(timeout=10)

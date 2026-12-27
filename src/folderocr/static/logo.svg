@@ -1,6 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
-  <title id="title">ScribeMaster</title>
-  <rect width="64" height="64" rx="15" fill="#123342" />
-  <path fill="#70e4c1" d="M50 7c-16 1-31 11-31 24l11-6-10 11 8-2c12-2 20-12 22-27Z" />
-  <path fill="#fff" d="M43 14 19 34c-7 7-5 12 4 12h12c5 0 4 4-3 5H10l-3 4h25c14-1 17-14 4-14H24c-4 0-4-2-1-5Z" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" role="img" aria-labelledby="title desc">
+  <title id="title">DecypherPDF icon</title>
+  <desc id="desc">An uppercase D with a folded page counter and a centered OCR scan line.</desc>
+  <path fill="#F96302" fill-rule="evenodd" d="M40 16 H184 A96 96 0 0 1 280 112 V208 A96 96 0 0 1 184 304 H40 Z     M96 72 H184 L224 112 V156 H96 Z     M96 164 H224 V208 A40 40 0 0 1 184 248 H96 Z     M64 156 H96 V164 H64 Z     M224 156 H256 V164 H224 Z     M184 83.313708499 L212.686291501 112 H184 Z" />
 </svg>

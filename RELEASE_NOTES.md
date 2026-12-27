@@ -1,4 +1,4 @@
-# ScribeMaster 0.1.0
+# decypherPDF 0.1.0
 
 Initial development version for testing with copies of scans.
 
