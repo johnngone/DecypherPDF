@@ -139,6 +139,32 @@ def span_quad(span):
 AUTHORED_FONT_NAMES = {"DPFTextLatin", "DPFTextUnicode", "OCRLatin", "OCRUnicode"}
 
 
+def placed_text_quad(span):
+    """Recover the line box from the baseline and font metrics used by add_text."""
+    ascender, descender = span["ascender"], span["descender"]
+    if ascender <= 0 or descender >= 0:
+        return span_quad(span)
+    baseline = np.asarray(span["chars"][0][2], dtype=float)
+    u = np.asarray(span["dir"], dtype=float)
+    v = np.array([-u[1], u[0]])
+    low, high = np.asarray(span["bbox"]).reshape(2, 2)
+    top = -ascender / (ascender - descender) * v
+    bottom = -descender / (ascender - descender) * v
+    lo, hi = np.minimum(top, bottom), np.maximum(top, bottom)
+    axis = int(np.argmax(np.abs(v)))
+    edge, extent = (low, lo) if u[axis] >= 0 else (high, hi)
+    size = (edge[axis] - baseline[axis]) / extent[axis]
+    along = 1 - axis
+    edge, extent = (high, hi) if u[along] >= 0 else (low, lo)
+    width = (edge[along] - baseline[along] - extent[along] * size) / u[along]
+    if size <= 0 or width <= 0:
+        return span_quad(span)
+    a = baseline - v * size * ascender
+    b = a + u * width
+    down = v * size * (ascender - descender)
+    return [a.tolist(), b.tolist(), (b + down).tolist(), (a + down).tolist()]
+
+
 def native_lines(page, include_hidden=False, include_authored=False):
     lines, seen = [], set()
     authored_fonts = (
@@ -162,17 +188,14 @@ def native_lines(page, include_hidden=False, include_authored=False):
         if not text.strip() or key in seen:
             continue
         seen.add(key)
+        placed = span["font"].split("+", 1)[-1] in authored_fonts
         lines.append(
             {
                 "text": text,
-                "quad": span_quad(span),
+                "quad": placed_text_quad(span) if placed else span_quad(span),
                 "confidence": None,
                 "origin": (
-                    "existing_ocr"
-                    if hidden
-                    else "authored"
-                    if span["font"].split("+", 1)[-1] in authored_fonts
-                    else "native"
+                    "existing_ocr" if hidden else "authored" if placed else "native"
                 ),
             }
         )

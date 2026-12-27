@@ -339,7 +339,7 @@ function paint(a) {
       for (let item of entries) {
         const el = item.target;
         if (item.isIntersecting) loadSheet(el);
-        else {
+        else if (!el.dataset.textDrag) {
           el.replaceChildren();
           delete el.dataset.loaded;
         }
@@ -528,11 +528,36 @@ function placeText() {
     "Click the Output page where you want to add text. Press Escape to cancel.",
   );
 }
+let cancelTextDrag = null;
 document.addEventListener("keydown", (event) => {
+  if (
+    !doc ||
+    modal.open ||
+    event.target.closest("input, textarea, select, [contenteditable]")
+  )
+    return;
   if (event.key === "Escape") {
+    cancelTextDrag?.();
     stopPlacingText();
     clearOCRSelection();
     if (selection) selectArea();
+  } else if (!writing && !cancelTextDrag) {
+    const key = event.key.toLowerCase();
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      ["z", "y"].includes(key)
+    ) {
+      event.preventDefault();
+      const action = key === "y" || event.shiftKey ? "redo" : "undo";
+      if (doc[action]) edit({ action });
+    } else if (key === "delete" || key === "backspace") {
+      const line = scrolls[1].querySelector(".ocr-handles")?.ocrLine;
+      if (line?.isConnected) {
+        event.preventDefault();
+        saveOCRTransform(line, "", null);
+      }
+    }
   }
 });
 
@@ -568,6 +593,47 @@ function clearOCRSelection() {
   scrolls[1].querySelector(".ocr-handles")?.remove();
 }
 
+function saveOCRTransform(line, text, quad) {
+  edit({
+    action: "correct",
+    page: Number(line.closest(".paper").dataset.n),
+    line: Number(line.dataset.line),
+    before: line.textContent,
+    text,
+    ...(quad ? { quad } : {}),
+  });
+}
+
+function overlapsSheet(points, { width, height }) {
+  const [a, b, , d] = points;
+  const axes = [
+    [1, 0],
+    [0, 1],
+    [a.y - b.y, b.x - a.x],
+    [a.y - d.y, d.x - a.x],
+  ];
+  return axes.every(([x, y]) => {
+    const text = points.map((p) => x * p.x + y * p.y);
+    const page = [0, x * width, y * height, x * width + y * height];
+    return (
+      Math.min(...text) < Math.max(...page) &&
+      Math.max(...text) > Math.min(...page)
+    );
+  });
+}
+
+function fitTextToSheet(points, { width, height }) {
+  const xs = points.map((p) => p.x),
+    ys = points.map((p) => p.y);
+  const dx =
+    Math.max(0, 0.02 - Math.min(...xs)) -
+    Math.max(0, Math.max(...xs) - width + 0.02);
+  const dy =
+    Math.max(0, 0.02 - Math.min(...ys)) -
+    Math.max(0, Math.max(...ys) - height + 0.02);
+  return points.map(({ x, y }) => [x + dx, y + dy]);
+}
+
 function selectOCRLine(line) {
   clearOCRSelection();
   const svg = line.ownerSVGElement;
@@ -595,13 +661,28 @@ function selectOCRLine(line) {
       ? topHandle
       : height + grip * 6;
   group.classList.add("ocr-handles");
+  group.ocrLine = line;
   group.setAttribute("transform", transform);
-  group.innerHTML = `<rect width="${width}" height="${height}"/>
+  const sides = [
+    ["left", 0, height / 2],
+    ["right", width, height / 2],
+    ["top", width / 2, 0],
+    ["bottom", width / 2, height],
+  ];
+  group.innerHTML = `<rect data-grip="move" width="${width}" height="${height}"><title>Drag to move</title></rect>
     <line x1="${width / 2}" x2="${width / 2}" y1="${rotationY < 0 ? 0 : height}" y2="${rotationY}"/>
     <circle data-grip="rotate" cx="${width / 2}" cy="${rotationY}" r="${grip}"><title>Drag to rotate</title></circle>
-    <rect data-grip="move" x="0" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to move</title></rect>
-    <rect data-grip="resize" x="${width - grip * 2}" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to resize</title></rect>`;
+    ${sides.map(([side, x, y]) => `<rect data-grip="${side}" x="${x - grip}" y="${y - grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to resize from the ${side}</title></rect>`).join("")}`;
   svg.append(group);
+  group.ondblclick = (event) => {
+    event.stopPropagation();
+    if (event.target.dataset.grip === "move")
+      correctLine(
+        Number(line.dataset.line),
+        line.textContent,
+        Number(sheet.dataset.n),
+      );
+  };
 
   group.onpointerdown = (event) => {
     const target = event.target;
@@ -612,14 +693,34 @@ function selectOCRLine(line) {
     const toPage = (e) =>
       new DOMPoint(e.clientX, e.clientY).matrixTransform(inverse);
     const start = toPage(event);
+    const localInverse = matrix.inverse();
+    const localStart = start.matrixTransform(localInverse);
     const center = new DOMPoint(width / 2, height / 2).matrixTransform(matrix);
     const angleAt = (p) => Math.atan2(p.y - center.y, p.x - center.x);
     let lastAngle = angleAt(start);
     let rotation = 0;
     const deadZone = Math.hypot(start.x - center.x, start.y - center.y) / 4;
     let quad = null;
+    let offPage = false;
+    let blip;
+    let dragging = false;
     target.setPointerCapture(event.pointerId);
+    cancelTextDrag = () => {
+      quad = null;
+      offPage = false;
+      target.onlostpointercapture?.();
+      if (target.hasPointerCapture(event.pointerId))
+        target.releasePointerCapture(event.pointerId);
+    };
+    sheet.dataset.textDrag = "1";
     target.onpointermove = (move) => {
+      if (
+        !dragging &&
+        Math.hypot(move.clientX - event.clientX, move.clientY - event.clientY) <
+          3
+      )
+        return;
+      dragging = true;
       const position = toPage(move);
       let next;
       if (action === "rotate") {
@@ -640,21 +741,21 @@ function selectOCRLine(line) {
           .rotate((rotation * 180) / Math.PI)
           .translate(-center.x, -center.y)
           .multiply(matrix);
-      } else if (action === "resize") {
-        const local = position.matrixTransform(matrix.inverse());
-        const initial = start.matrixTransform(matrix.inverse());
-        const horizontal =
-          Math.abs(initial.x) > 1
-            ? local.x / initial.x
-            : 1 + (local.x - initial.x) / width;
-        next = matrix.scale(
-          Math.max(1 / width, horizontal),
-          Math.max(1 / height, local.y / initial.y),
-        );
-      } else {
+      } else if (action === "move") {
         next = new DOMMatrix()
           .translate(position.x - start.x, position.y - start.y)
           .multiply(matrix);
+      } else {
+        const local = position.matrixTransform(localInverse);
+        const dx = local.x - localStart.x,
+          dy = local.y - localStart.y;
+        const left = action === "left" ? Math.min(width - 1, dx) : 0;
+        const top = action === "top" ? Math.min(height - 1, dy) : 0;
+        const right = action === "right" ? Math.max(1, width + dx) : width;
+        const bottom = action === "bottom" ? Math.max(1, height + dy) : height;
+        next = matrix
+          .translate(left, top)
+          .scale((right - left) / width, (bottom - top) / height);
       }
       const corners = [
         [0, 0],
@@ -666,13 +767,31 @@ function selectOCRLine(line) {
         new DOMPoint(x, y).matrixTransform(next),
       );
       if (
+        action !== "move" &&
         !points.every(
           (p) =>
             p.x >= 0 && p.y >= 0 && p.x < bounds.width && p.y < bounds.height,
         )
       )
         return;
-      quad = points.map(({ x, y }) => [x, y]);
+      if (action === "move") {
+        offPage = !overlapsSheet(points, bounds);
+        quad = offPage ? null : fitTextToSheet(points, bounds);
+        group.classList.toggle("ocr-off-page", offPage);
+        line.classList.toggle("ocr-off-page", offPage);
+        if (offPage && !blip) {
+          blip = document.createElement("span");
+          blip.className = "ocr-trash-blip";
+          document.body.append(blip);
+        }
+        if (blip) {
+          blip.style.left = move.clientX + "px";
+          blip.style.top = move.clientY + "px";
+          blip.classList.toggle("active", offPage);
+        }
+      } else {
+        quad = points.map(({ x, y }) => [x, y]);
+      }
       const preview =
         "matrix(" +
         [next.a, next.b, next.c, next.d, next.e, next.f].join(" ") +
@@ -682,22 +801,21 @@ function selectOCRLine(line) {
     };
     target.onpointercancel = () => {
       quad = null;
+      offPage = false;
     };
     target.onlostpointercapture = () => {
       target.onpointermove = null;
       target.onpointercancel = null;
       target.onlostpointercapture = null;
+      cancelTextDrag = null;
+      delete sheet.dataset.textDrag;
+      blip?.remove();
+      group.classList.remove("ocr-off-page");
+      line.classList.remove("ocr-off-page");
       line.setAttribute("transform", transform);
       group.setAttribute("transform", transform);
-      if (!quad) return;
-      edit({
-        action: "correct",
-        page: Number(sheet.dataset.n),
-        line: Number(line.dataset.line),
-        before: line.textContent,
-        text: line.textContent,
-        quad,
-      });
+      if (offPage) saveOCRTransform(line, "", null);
+      else if (quad) saveOCRTransform(line, line.textContent, quad);
     };
   };
 }

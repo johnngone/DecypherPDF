@@ -915,8 +915,40 @@ dialog #toast {
 .ocr-handles { stroke: var(--accent); stroke-width: 1.5px; pointer-events: none; }
 .ocr-handles > * { vector-effect: non-scaling-stroke; fill: none; }
 .ocr-handles [data-grip] { fill: white; cursor: grab; pointer-events: all; touch-action: none; }
-.ocr-handles [data-grip="move"] { cursor: move; }
-.ocr-handles [data-grip="resize"] { cursor: nwse-resize; }
+.ocr-handles [data-grip="move"] { cursor: move; fill: transparent; }
+.ocr-handles [data-grip="left"],
+.ocr-handles [data-grip="right"] { cursor: ew-resize; }
+.ocr-handles [data-grip="top"],
+.ocr-handles [data-grip="bottom"] { cursor: ns-resize; }
+.paper .ocr-handles, .paper text[data-line] { transition: opacity 120ms ease; }
+.paper .ocr-off-page { opacity: 0; }
+.ocr-trash-blip {
+  position: fixed;
+  z-index: 25;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(1.6);
+  opacity: 0;
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+.ocr-trash-blip.active {
+  transform: translate(-50%, -50%) scale(.45);
+  opacity: 1;
+  animation: ocr-blip 160ms ease-out;
+}
+@keyframes ocr-blip {
+  from { transform: translate(-50%, -50%) scale(1.6); opacity: .45; }
+  to { transform: translate(-50%, -50%) scale(.45); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .paper .ocr-handles, .paper text[data-line], .ocr-trash-blip.active {
+    transition: none;
+    animation: none;
+  }
+}
 
 .tools #detail { margin-inline-start: auto; white-space: nowrap; color: var(--ink); }
 .label .scan-format { white-space: nowrap; }

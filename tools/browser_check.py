@@ -177,7 +177,10 @@ def main():
                     page.get_by_text("Overlay", exact=True).click()
                     for handle, dx, dy in [
                         ("move", -20, 15),
-                        ("resize", -12, 4),
+                        ("right", -12, 0),
+                        ("left", 8, 0),
+                        ("top", 0, -8),
+                        ("bottom", 0, 5),
                         ("rotate", 8, 0),
                     ]:
                         before = line.get_attribute("transform")
@@ -207,9 +210,12 @@ def main():
                                     assert (
                                         abs(preview[3] - initial[3] - dy * step / 4) < 2
                                     )
-                                if handle == "resize":
+                                if (
+                                    handle in ("left", "right", "top", "bottom")
+                                    and max(abs(dx), abs(dy)) * step / 4 >= 3
+                                ):
                                     resized = page.locator(
-                                        '[data-grip="resize"]'
+                                        f'[data-grip="{handle}"]'
                                     ).bounding_box()
                                     assert (
                                         abs(
@@ -243,7 +249,35 @@ def main():
                             "(before) => { const line = outPages.querySelector('text[data-line]'); return line && line.getAttribute('transform') !== before; }",
                             arg=before,
                         )
-                    for _ in range(4):
+                    line.click()
+                    assert page.locator(".ocr-handles [data-grip]").count() == 6
+                    box = page.locator('[data-grip="move"]').bounding_box()
+                    sheet = line.locator(
+                        "xpath=ancestor::div[contains(@class,'paper')]"
+                    ).bounding_box()
+                    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                    outside = sheet["x"] + sheet["width"] + box["width"] / 2 + 20
+                    page.mouse.move(x, y)
+                    page.mouse.down()
+                    page.mouse.move(outside, y, steps=5)
+                    page.wait_for_selector(".ocr-trash-blip.active")
+                    page.mouse.move(x, y, steps=5)
+                    page.wait_for_selector(".ocr-trash-blip.active", state="detached")
+                    page.mouse.move(outside, y, steps=5)
+                    page.mouse.up()
+                    line.wait_for(state="detached")
+                    page.keyboard.press("Control+z")
+                    line.wait_for()
+                    page.keyboard.press("Control+y")
+                    line.wait_for(state="detached")
+                    page.keyboard.press("Control+z")
+                    line.wait_for()
+                    line.click()
+                    page.keyboard.press("Backspace")
+                    line.wait_for(state="detached")
+                    page.keyboard.press("Control+z")
+                    line.wait_for()
+                    for _ in range(7):
                         page.click("#undo")
                         page.wait_for_function("!writing")
                     page.wait_for_selector("#revision:text('Published')")
