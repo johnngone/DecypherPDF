@@ -231,11 +231,12 @@ function textSVG(data, w, h) {
       n = c[1] - a[1],
       len = Math.hypot(u, v),
       ht = Math.hypot(m, n);
-    let hidden = line.origin !== "native";
-    const lineIndex = hidden ? idx++ : null;
+    const editable = line.origin !== "native";
+    const lineIndex = editable ? idx++ : null;
     if (!len || !ht) continue;
-    if (!hidden && mode === "OCR only") continue;
-    let color = mode === "Overlay" ? "#b52011" : hidden ? "#1c2e3d" : "#25689b";
+    if (!editable && mode === "OCR only") continue;
+    let color =
+      mode === "Overlay" ? "#b52011" : editable ? "#1c2e3d" : "#25689b";
     svg +=
       '<text transform="matrix(' +
       [u / len, v / len, m / ht, n / ht, ...a].join(" ") +
@@ -248,7 +249,9 @@ function textSVG(data, w, h) {
       '" textLength="' +
       len +
       '" lengthAdjust="spacingAndGlyphs" ' +
-      (hidden ? 'data-line="' + lineIndex + '" data-height="' + ht + '"' : "") +
+      (editable
+        ? 'data-line="' + lineIndex + '" data-height="' + ht + '"'
+        : "") +
       ">" +
       esc(line.text) +
       "</text>";
@@ -670,7 +673,7 @@ function selectOCRLine(line) {
 function correctLine(index, before, p) {
   show(
     "Correct OCR · page " + p,
-    field("line", "Hidden text", before) +
+    field("line", "Text", before) +
       btn(
         "Apply to draft",
         "edit({action:'correct',page:" +

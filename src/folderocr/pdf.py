@@ -136,8 +136,21 @@ def span_quad(span):
     ]
 
 
-def native_lines(page, include_hidden=False):
+AUTHORED_FONT_NAMES = {"DPFTextLatin", "DPFTextUnicode", "OCRLatin", "OCRUnicode"}
+
+
+def native_lines(page, include_hidden=False, include_authored=False):
     lines, seen = [], set()
+    authored_fonts = (
+        {
+            name.split("+", 1)[-1]
+            for _, _, _, name, alias, *_ in page.get_fonts()
+            if alias in AUTHORED_FONT_NAMES
+            and alphanumeric_font(name).endswith("notosansregular")
+        }
+        if include_authored
+        else set()
+    )
     for span in page.get_texttrace():
         hidden = span["type"] == 3 or span.get("opacity", 1) == 0
         if hidden and not include_hidden:
@@ -154,10 +167,20 @@ def native_lines(page, include_hidden=False):
                 "text": text,
                 "quad": span_quad(span),
                 "confidence": None,
-                "origin": "existing_ocr" if hidden else "native",
+                "origin": (
+                    "existing_ocr"
+                    if hidden
+                    else "authored"
+                    if span["font"].split("+", 1)[-1] in authored_fonts
+                    else "native"
+                ),
             }
         )
     return lines
+
+
+def alphanumeric_font(name):
+    return "".join(char.lower() for char in name if char.isalnum())
 
 
 def affine(quad, matrix):
@@ -280,6 +303,8 @@ def add_text(page, lines, invisible=True):
             else fallback
         )
         name = "OCRLatin" if font is primary else "OCRUnicode"
+        if not invisible:
+            name = "DPFTextLatin" if font is primary else "DPFTextUnicode"
         if name not in inserted:
             page.insert_font(
                 fontname=name, fontbuffer=font.buffer, set_simple=font is primary

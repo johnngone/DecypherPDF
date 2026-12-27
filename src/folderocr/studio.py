@@ -396,7 +396,7 @@ def install(app, service, get_job, original, lock):
                     text = [
                         line["text"]
                         for line in ed.lines_for(p)
-                        if line["origin"] == "existing_ocr"
+                        if line["origin"] != "native"
                     ]
                     return dict(
                         page=i,

@@ -164,16 +164,17 @@ def main():
                     page.mouse.up()
                     assert page.evaluate("outPages.scrollLeft") > left
                     page.mouse.dblclick(x, y)
-                    page.fill("#newText", "Added OCR sample")
-                    page.select_option("#textLayer", "ocr")
+                    page.fill("#newText", "Added visible text")
+                    page.select_option("#textLayer", "visible")
                     page.get_by_text("Apply to draft", exact=True).click()
                     page.wait_for_selector("#revision:text('Draft')")
                     page.get_by_text("OCR only", exact=True).click()
                     page.wait_for_function(
-                        "outPages.textContent.includes('Added OCR sample')"
+                        "outPages.textContent.includes('Added visible text')"
                     )
                     page.evaluate("scale(0)")
                     line = page.locator("#outPages text[data-line]").first
+                    page.get_by_text("Overlay", exact=True).click()
                     for handle, dx, dy in [
                         ("move", -20, 15),
                         ("resize", -12, 4),

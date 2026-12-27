@@ -18,7 +18,14 @@ from PIL import Image
 from . import archives
 from .files import atomic_json, contained, sha256, sync_dir, verified_copy
 from .naming import validate_job_paths
-from .pdf import add_text, image_to_pdf, native_lines, strip_invisible_text
+from .pdf import (
+    AUTHORED_FONT_NAMES,
+    add_text,
+    alphanumeric_font,
+    image_to_pdf,
+    native_lines,
+    strip_invisible_text,
+)
 
 
 def uid():
@@ -279,12 +286,34 @@ def page_pdf(root, state, job, row, source=False):
 
 
 def lines_for(page):
-    records = native_lines(page, include_hidden=True)
+    records = native_lines(page, include_hidden=True, include_authored=True)
     for line in records:
         line["quad"] = [
             list(fitz.Point(*p) * page.rotation_matrix) for p in line["quad"]
         ]
     return records
+
+
+def strip_authored_text(pdf, page, font_aliases):
+    """Remove visible text painted with the app's text fonts, retaining OCR."""
+    font, mode = None, 0
+    saved = []
+    content = []
+    for instruction in pikepdf.parse_content_stream(page):
+        operands, operator = instruction
+        command = str(operator)
+        if command == "q":
+            saved.append((font, mode))
+        elif command == "Q" and saved:
+            font, mode = saved.pop()
+        elif command == "Tf":
+            font = str(operands[0])
+        elif command == "Tr":
+            mode = int(operands[0])
+        if command in ("TJ", "Tj") and font in font_aliases and mode == 0:
+            continue
+        content.append(instruction)
+    page.Contents = pdf.make_stream(pikepdf.unparse_content_stream(content))
 
 
 def rotate_rect(coords, angle):
@@ -473,14 +502,22 @@ def transform(paths, root, state, job, row, op, other=None):
             doc.save(target, deflate=True, garbage=4)
     elif action == "correct":
         with fitz.open(old) as doc:
+            original_page = doc[row["index"]]
+            aliases = {
+                "/" + alias
+                for _, _, _, name, alias, *_ in original_page.get_fonts()
+                if alias in AUTHORED_FONT_NAMES
+                and alphanumeric_font(name).endswith("notosansregular")
+            }
             lines = [
                 line
-                for line in native_lines(doc[row["index"]], True)
-                if line["origin"] == "existing_ocr"
+                for line in native_lines(original_page, True, include_authored=True)
+                if line["origin"] != "native"
             ]
         n = int(op["line"])
         if not 0 <= n < len(lines) or lines[n]["text"] != op["before"]:
             raise ValueError("Text changed. Inspect the line again.")
+        origin = lines[n]["origin"]
         lines[n]["text"] = op["text"]
         if (quad := op.get("quad")) is not None:
             if len(quad) != 4:
@@ -503,11 +540,18 @@ def transform(paths, root, state, job, row, op, other=None):
                 ]
         with pikepdf.open(old) as src, pikepdf.new() as one:
             one.pages.append(src.pages[row["index"]])
-            strip_invisible_text(one, one.pages[0])
+            if origin == "authored":
+                strip_authored_text(one, one.pages[0], aliases)
+            else:
+                strip_invisible_text(one, one.pages[0])
             data = io.BytesIO()
             one.save(data)
         with fitz.open(stream=data.getvalue(), filetype="pdf") as doc:
-            add_text(doc[0], lines)
+            add_text(
+                doc[0],
+                [line for line in lines if line["origin"] == origin],
+                invisible=origin != "authored",
+            )
             doc.subset_fonts()
             doc.save(target, deflate=True, garbage=4)
     elif action == "annotate":
