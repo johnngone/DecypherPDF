@@ -184,6 +184,9 @@ def main():
                         line.click()
                         grip = page.locator(f'[data-grip="{handle}"]').bounding_box()
                         assert grip
+                        initial = line.evaluate(
+                            "(line) => { const m = line.getScreenCTM(); return [m.a, m.b, m.e, m.f]; }"
+                        )
                         with page.expect_response(
                             lambda r: r.url.endswith("/edit")
                             and r.request.method == "POST"
@@ -192,7 +195,48 @@ def main():
                             y = grip["y"] + grip["height"] / 2
                             page.mouse.move(x, y)
                             page.mouse.down()
-                            page.mouse.move(x + dx, y + dy, steps=4)
+                            for step in range(1, 5):
+                                page.mouse.move(x + dx * step / 4, y + dy * step / 4)
+                                preview = line.evaluate(
+                                    "(line) => { const m = line.getScreenCTM(); return [m.a, m.b, m.e, m.f]; }"
+                                )
+                                if handle == "move":
+                                    assert (
+                                        abs(preview[2] - initial[2] - dx * step / 4) < 2
+                                    )
+                                    assert (
+                                        abs(preview[3] - initial[3] - dy * step / 4) < 2
+                                    )
+                                if handle == "resize":
+                                    resized = page.locator(
+                                        '[data-grip="resize"]'
+                                    ).bounding_box()
+                                    assert (
+                                        abs(
+                                            resized["x"]
+                                            + resized["width"] / 2
+                                            - x
+                                            - dx * step / 4
+                                        )
+                                        < 2
+                                    )
+                                    assert (
+                                        abs(
+                                            resized["y"]
+                                            + resized["height"] / 2
+                                            - y
+                                            - dy * step / 4
+                                        )
+                                        < 2
+                                    )
+                                if handle == "rotate":
+                                    from math import atan2, degrees
+
+                                    change = degrees(
+                                        atan2(preview[1], preview[0])
+                                        - atan2(initial[1], initial[0])
+                                    )
+                                    assert abs((change + 180) % 360 - 180) < 25
                             page.mouse.up()
                         assert saved.value.ok, saved.value.text()
                         page.wait_for_function(

@@ -576,15 +576,29 @@ function selectOCRLine(line) {
   const height = Number(line.dataset.height);
   const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
   const transform = line.getAttribute("transform");
-  const matrix = line.transform.baseVal.getItem(0).matrix;
+  const original = line.transform.baseVal.getItem(0).matrix;
+  const matrix = new DOMMatrix([
+    original.a,
+    original.b,
+    original.c,
+    original.d,
+    original.e,
+    original.f,
+  ]);
   const bounds = svg.viewBox.baseVal;
   const screen = svg.getScreenCTM();
   const grip = 6 / Math.hypot(screen.a, screen.b);
+  const topHandle = -grip * 6;
+  const top = new DOMPoint(width / 2, topHandle).matrixTransform(matrix);
+  const rotationY =
+    top.x >= 0 && top.y >= 0 && top.x < bounds.width && top.y < bounds.height
+      ? topHandle
+      : height + grip * 6;
   group.classList.add("ocr-handles");
   group.setAttribute("transform", transform);
   group.innerHTML = `<rect width="${width}" height="${height}"/>
-    <line x1="${width / 2}" x2="${width / 2}" y1="0" y2="${-grip * 3}"/>
-    <circle data-grip="rotate" cx="${width / 2}" cy="${-grip * 3}" r="${grip}"><title>Drag to rotate</title></circle>
+    <line x1="${width / 2}" x2="${width / 2}" y1="${rotationY < 0 ? 0 : height}" y2="${rotationY}"/>
+    <circle data-grip="rotate" cx="${width / 2}" cy="${rotationY}" r="${grip}"><title>Drag to rotate</title></circle>
     <rect data-grip="move" x="0" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to move</title></rect>
     <rect data-grip="resize" x="${width - grip * 2}" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to resize</title></rect>`;
   svg.append(group);
@@ -600,24 +614,42 @@ function selectOCRLine(line) {
     const start = toPage(event);
     const center = new DOMPoint(width / 2, height / 2).matrixTransform(matrix);
     const angleAt = (p) => Math.atan2(p.y - center.y, p.x - center.x);
+    let lastAngle = angleAt(start);
+    let rotation = 0;
+    const deadZone = Math.hypot(start.x - center.x, start.y - center.y) / 4;
     let quad = null;
     target.setPointerCapture(event.pointerId);
     target.onpointermove = (move) => {
       const position = toPage(move);
       let next;
       if (action === "rotate") {
-        const degrees = ((angleAt(position) - angleAt(start)) * 180) / Math.PI;
+        if (
+          Math.hypot(position.x - center.x, position.y - center.y) < deadZone
+        ) {
+          lastAngle = null;
+          return;
+        }
+        const angle = angleAt(position);
+        if (lastAngle !== null) {
+          const delta = angle - lastAngle;
+          rotation += Math.atan2(Math.sin(delta), Math.cos(delta));
+        }
+        lastAngle = angle;
         next = new DOMMatrix()
           .translate(center.x, center.y)
-          .rotate(degrees)
+          .rotate((rotation * 180) / Math.PI)
           .translate(-center.x, -center.y)
           .multiply(matrix);
       } else if (action === "resize") {
         const local = position.matrixTransform(matrix.inverse());
         const initial = start.matrixTransform(matrix.inverse());
+        const horizontal =
+          Math.abs(initial.x) > 1
+            ? local.x / initial.x
+            : 1 + (local.x - initial.x) / width;
         next = matrix.scale(
-          Math.max(1, width + local.x - initial.x) / width,
-          Math.max(1, height + local.y - initial.y) / height,
+          Math.max(1 / width, horizontal),
+          Math.max(1 / height, local.y / initial.y),
         );
       } else {
         next = new DOMMatrix()
