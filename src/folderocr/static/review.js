@@ -180,8 +180,9 @@ function textSVG(data, w, h) {
       n = c[1] - a[1],
       len = Math.hypot(u, v),
       ht = Math.hypot(m, n);
-    if (!len || !ht) continue;
     let hidden = line.origin !== "native";
+    const lineIndex = hidden ? idx++ : null;
+    if (!len || !ht) continue;
     if (!hidden && mode === "OCR only") continue;
     let color = mode === "Overlay" ? "#b52011" : hidden ? "#1c2e3d" : "#25689b";
     svg +=
@@ -196,7 +197,7 @@ function textSVG(data, w, h) {
       '" textLength="' +
       len +
       '" lengthAdjust="spacingAndGlyphs" ' +
-      (hidden ? 'data-line="' + idx++ + '"' : "") +
+      (hidden ? 'data-line="' + lineIndex + '" data-height="' + ht + '"' : "") +
       ">" +
       esc(line.text) +
       "</text>";
@@ -274,6 +275,7 @@ async function loadSheet(el) {
   if (!src || rawMode === "source") marks(el);
 }
 function paint(a) {
+  clearOCRSelection();
   $("mode").innerHTML = ["PDF", "OCR only", "Overlay"]
     .map((s) => btn(s, "setMode('" + s + "')", mode === s ? "on" : ""))
     .join("");
@@ -343,6 +345,7 @@ function marks(el) {
     if (n.page == el.dataset.n && n.rect && !n.resolved) box(el, n.rect);
 }
 function selectArea() {
+  clearOCRSelection();
   selection = !selection;
   document.body.classList.toggle("selecting", selection);
   $("region").classList.toggle("primary", selection);
@@ -396,6 +399,7 @@ for (let v of scrolls) {
       selection ||
       zoom <= 1 ||
       event.button !== 0 ||
+      event.target.closest("[data-line], .ocr-handles") ||
       !event.target.closest(".paper")
     )
       return;
@@ -422,7 +426,13 @@ for (let v of scrolls) {
     window.addEventListener("pointercancel", stop);
   });
   v.addEventListener("click", (event) => {
-    if (!placingText) return;
+    if (!placingText) {
+      if (selection || event.target.closest(".ocr-handles")) return;
+      const line = event.target.closest("[data-line]");
+      if (line && v === scrolls[1]) selectOCRLine(line);
+      else clearOCRSelection();
+      return;
+    }
     const sheet = event.target.closest(".paper");
     if (!sheet || v !== scrolls[1]) return;
     stopPlacingText();
@@ -467,6 +477,7 @@ function placeText() {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     stopPlacingText();
+    clearOCRSelection();
     if (selection) selectArea();
   }
 });
@@ -497,6 +508,112 @@ function addTextAt(sheet, clientX, clientY) {
       ),
   );
   $("newText").focus();
+}
+
+function clearOCRSelection() {
+  scrolls[1].querySelector(".ocr-handles")?.remove();
+}
+
+function selectOCRLine(line) {
+  clearOCRSelection();
+  const svg = line.ownerSVGElement;
+  const sheet = svg.closest(".paper");
+  const width = Number(line.getAttribute("textLength"));
+  const height = Number(line.dataset.height);
+  const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+  const transform = line.getAttribute("transform");
+  const matrix = line.transform.baseVal.getItem(0).matrix;
+  const bounds = svg.viewBox.baseVal;
+  const screen = svg.getScreenCTM();
+  const grip = 6 / Math.hypot(screen.a, screen.b);
+  group.classList.add("ocr-handles");
+  group.setAttribute("transform", transform);
+  group.innerHTML = `<rect width="${width}" height="${height}"/>
+    <line x1="${width / 2}" x2="${width / 2}" y1="0" y2="${-grip * 3}"/>
+    <circle data-grip="rotate" cx="${width / 2}" cy="${-grip * 3}" r="${grip}"><title>Drag to rotate</title></circle>
+    <rect data-grip="move" x="0" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to move</title></rect>
+    <rect data-grip="resize" x="${width - grip * 2}" y="${height + grip}" width="${grip * 2}" height="${grip * 2}"><title>Drag to resize</title></rect>`;
+  svg.append(group);
+
+  group.onpointerdown = (event) => {
+    const target = event.target;
+    const action = target.dataset.grip;
+    if (!action || event.button !== 0 || writing) return;
+    event.stopPropagation();
+    const inverse = svg.getScreenCTM().inverse();
+    const toPage = (e) =>
+      new DOMPoint(e.clientX, e.clientY).matrixTransform(inverse);
+    const start = toPage(event);
+    const center = new DOMPoint(width / 2, height / 2).matrixTransform(matrix);
+    const angleAt = (p) => Math.atan2(p.y - center.y, p.x - center.x);
+    let quad = null;
+    target.setPointerCapture(event.pointerId);
+    target.onpointermove = (move) => {
+      const position = toPage(move);
+      let next;
+      if (action === "rotate") {
+        const degrees = ((angleAt(position) - angleAt(start)) * 180) / Math.PI;
+        next = new DOMMatrix()
+          .translate(center.x, center.y)
+          .rotate(degrees)
+          .translate(-center.x, -center.y)
+          .multiply(matrix);
+      } else if (action === "resize") {
+        const local = position.matrixTransform(matrix.inverse());
+        const initial = start.matrixTransform(matrix.inverse());
+        next = matrix.scale(
+          Math.max(1, width + local.x - initial.x) / width,
+          Math.max(1, height + local.y - initial.y) / height,
+        );
+      } else {
+        next = new DOMMatrix()
+          .translate(position.x - start.x, position.y - start.y)
+          .multiply(matrix);
+      }
+      const corners = [
+        [0, 0],
+        [width, 0],
+        [width, height],
+        [0, height],
+      ];
+      const points = corners.map(([x, y]) =>
+        new DOMPoint(x, y).matrixTransform(next),
+      );
+      if (
+        !points.every(
+          (p) =>
+            p.x >= 0 && p.y >= 0 && p.x < bounds.width && p.y < bounds.height,
+        )
+      )
+        return;
+      quad = points.map(({ x, y }) => [x, y]);
+      const preview =
+        "matrix(" +
+        [next.a, next.b, next.c, next.d, next.e, next.f].join(" ") +
+        ")";
+      group.setAttribute("transform", preview);
+      line.setAttribute("transform", preview);
+    };
+    target.onpointercancel = () => {
+      quad = null;
+    };
+    target.onlostpointercapture = () => {
+      target.onpointermove = null;
+      target.onpointercancel = null;
+      target.onlostpointercapture = null;
+      line.setAttribute("transform", transform);
+      group.setAttribute("transform", transform);
+      if (!quad) return;
+      edit({
+        action: "correct",
+        page: Number(sheet.dataset.n),
+        line: Number(line.dataset.line),
+        before: line.textContent,
+        text: line.textContent,
+        quad,
+      });
+    };
+  };
 }
 
 function correctLine(index, before, p) {

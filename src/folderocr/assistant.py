@@ -179,6 +179,7 @@ class Action(StrictModel):
     angle: Literal[-90, 90, 180, 270] | None = None
     to: int | None = Field(None, ge=1)
     line: int | None = Field(None, ge=0)
+    quad: list[tuple[float, float]] | None = None
     visible: bool | None = None
     before: str | None = None
     text: str | None = None

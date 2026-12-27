@@ -911,3 +911,9 @@ dialog #toast {
 }
 
 .placing-text .processed .paper { cursor: crosshair; }
+
+.ocr-handles { stroke: var(--accent); stroke-width: 1.5px; pointer-events: none; }
+.ocr-handles > * { vector-effect: non-scaling-stroke; fill: none; }
+.ocr-handles [data-grip] { fill: white; cursor: grab; pointer-events: all; touch-action: none; }
+.ocr-handles [data-grip="move"] { cursor: move; }
+.ocr-handles [data-grip="resize"] { cursor: nwse-resize; }

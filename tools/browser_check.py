@@ -167,7 +167,35 @@ def main():
                     page.wait_for_function(
                         "outPages.textContent.includes('Added OCR sample')"
                     )
-                    page.click("#undo")
+                    page.evaluate("scale(0)")
+                    line = page.locator("#outPages text[data-line]").first
+                    for handle, dx, dy in [
+                        ("move", -20, 15),
+                        ("resize", -12, 4),
+                        ("rotate", 8, 0),
+                    ]:
+                        before = line.get_attribute("transform")
+                        line.click()
+                        grip = page.locator(f'[data-grip="{handle}"]').bounding_box()
+                        assert grip
+                        with page.expect_response(
+                            lambda r: r.url.endswith("/edit")
+                            and r.request.method == "POST"
+                        ) as saved:
+                            x = grip["x"] + grip["width"] / 2
+                            y = grip["y"] + grip["height"] / 2
+                            page.mouse.move(x, y)
+                            page.mouse.down()
+                            page.mouse.move(x + dx, y + dy, steps=4)
+                            page.mouse.up()
+                        assert saved.value.ok, saved.value.text()
+                        page.wait_for_function(
+                            "(before) => { const line = outPages.querySelector('text[data-line]'); return line && line.getAttribute('transform') !== before; }",
+                            arg=before,
+                        )
+                    for _ in range(4):
+                        page.click("#undo")
+                        page.wait_for_function("!writing")
                     page.wait_for_selector("#revision:text('Published')")
                     page.get_by_text("↻ Rotate", exact=True).click()
                     page.wait_for_selector("#revision:text('Draft')")

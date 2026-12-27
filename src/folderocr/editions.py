@@ -482,6 +482,25 @@ def transform(paths, root, state, job, row, op, other=None):
         if not 0 <= n < len(lines) or lines[n]["text"] != op["before"]:
             raise ValueError("Text changed. Inspect the line again.")
         lines[n]["text"] = op["text"]
+        if (quad := op.get("quad")) is not None:
+            if len(quad) != 4:
+                raise ValueError("A text line needs four corners.")
+            with fitz.open(old) as doc:
+                page = doc[row["index"]]
+                page.set_rotation(row["turn"])
+                points = [fitz.Point(*corner) for corner in quad]
+                if any(not page.rect.contains(point) for point in points):
+                    raise ValueError("Keep the text line inside the page.")
+                along, down = points[1] - points[0], points[3] - points[0]
+                if (
+                    min(abs(along), abs(down)) < 1
+                    or abs(points[0] + along + down - points[2]) > 0.01
+                    or along.x * down.y - along.y * down.x < 0.2
+                ):
+                    raise ValueError("Invalid text line shape.")
+                lines[n]["quad"] = [
+                    list(point * page.derotation_matrix) for point in points
+                ]
         with pikepdf.open(old) as src, pikepdf.new() as one:
             one.pages.append(src.pages[row["index"]])
             strip_invisible_text(one, one.pages[0])
