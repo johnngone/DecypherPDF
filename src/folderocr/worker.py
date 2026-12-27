@@ -192,7 +192,11 @@ def preflight_job(db, paths, job, cleaned, profile, work, update):
         if target.exists():
             raise FileExistsError(f"Reserved destination already exists: {target}")
 
-    stamp = {"version": 6, "input": sha256(cleaned), "profile": profile.model_dump()}
+    stamp = {
+        "version": 6,
+        "input": sha256(cleaned),
+        "profile": profile.model_dump(exclude={"auto_layout"}),
+    }
     receipt = work / "preflight.json"
     converted = work / "preflight-output.pdf"
     draft = work / "preflight-draft.pdf"
@@ -634,7 +638,10 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
             add_text(doc[index], record["added_lines"])
             if analysis and (rotation := analysis["features"][index]["rotation"]):
                 doc[index].set_rotation(rotation)
+        source_total = total
         doc.subset_fonts()
+        inherited_outline = False
+        verify_titles = set()
         with fitz.open(work / "normalized.pdf") as original:
             metadata = original.metadata
             notes = prepared_output.get("warnings", [])
@@ -646,23 +653,48 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 ).strip()
             doc.set_metadata(metadata)
             try:
-                doc.set_toc(
-                    original.get_toc(simple=False)
-                    or (analysis["toc"] if analysis else [])
-                )
+                source_outline = original.get_toc(simple=False)
+                outline = source_outline or (analysis["toc"] if analysis else [])
+                if analysis and source_outline and job.get("bundle"):
+                    from .smart import bundle_navigation
+
+                    outline, verify_titles = bundle_navigation(
+                        source_outline, analysis["toc"], job["bundle"], records, analysis["features"]
+                    )
+                doc.set_toc(outline)
+                inherited_outline = bool(source_outline)
             except Exception:
                 warnings.append("Original table of contents could not be transferred")
+        if analysis and profile.auto_layout and profile.image_mode == "custom":
+            from .assembly import assemble_verified
+
+            with fitz.open(work / "preflight-draft.pdf") as scans:
+                records = assemble_verified(
+                    doc, scans, records, analysis, update, check_work
+                )
+            total = len(records)
         ready = work / "ready.pdf"
         save_searchable_pdf(doc, ready, check=lambda: _cancel(db, job_id))
         _cancel(db, job_id)
         update(stage="Verifying PDF integrity and text layer")
         with fitz.open(ready) as final:
             if analysis:
-                for _, title, num in final.get_toc():
-                    if not 1 <= num <= len(final) or (
-                        title.casefold()
-                        not in " ".join(final[num - 1].get_text().split()).casefold()
+                from .smart import heading_key
+
+                for _, title, num, destination in final.get_toc(simple=False):
+                    if destination.get("kind") in (
+                        fitz.LINK_URI, fitz.LINK_LAUNCH, fitz.LINK_GOTOR
                     ):
+                        continue
+                    invalid_target = not 1 <= num <= len(final)
+                    absent_heading = (
+                        (not inherited_outline or title in verify_titles)
+                        and not invalid_target
+                        and title != f"Sheet {analysis['features'][num - 1].get('sheet')}"
+                        and f" {heading_key(title)} "
+                        not in f" {heading_key(final[num - 1].get_text())} "
+                    )
+                    if invalid_target or absent_heading:
                         analysis["findings"].append(
                             dict(
                                 page=max(1, min(num, len(final))),
@@ -681,7 +713,19 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                         )
                     )
                 atomic_json(work / "analysis.json", analysis)
-                update(finding_count=len(analysis["findings"]))
+                update(
+                    finding_count=sum(
+                        f["level"] == "warning" for f in analysis["findings"]
+                    )
+                )
+                if analysis.get("source_groups"):
+                    atomic_json(work / "assembled-pages.json", records)
+                    update(
+                        source_pages=source_total,
+                        total_pages=total,
+                        completed_pages=total,
+                        completed_page_numbers=list(range(1, total + 1)),
+                    )
             if len(final) != total:
                 raise OSError("Output page count differs from input")
             for index, record in enumerate(records):
@@ -719,6 +763,8 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
             "units": "PDF points, top-left origin, one-based pages",
             "quad_order": "reading-oriented top-left, top-right, bottom-right, bottom-left",
             "pages": records,
+            "source_pages": source_total,
+            "assembly": analysis.get("assembly", []) if analysis else [],
             "warnings": list(dict.fromkeys(warnings)),
             "timing": {
                 "ocr_seconds": sum(p["ocr_seconds"] for p in records),

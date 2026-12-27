@@ -955,3 +955,5 @@ dialog #toast {
 @media (max-width: 1050px) {
   .label { overflow-x: auto; }
 }
+
+.contact-sheet { width: 100%; height: auto; margin-top: 12px; cursor: pointer; }

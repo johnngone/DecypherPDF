@@ -221,6 +221,7 @@ async function settings(tab = 0) {
       { custom: "Smart lossy", lossless: "Lossless" },
       profile.image_mode,
     ) +
+      check("autoLayout", "Apply verified swaps, foldout joins and scanner-border crops (Smart lossy)", profile.auto_layout) +
       select(
         "defColor",
         "Color",
@@ -462,6 +463,7 @@ async function saveSettings(t) {
     Object.assign(profile, {
       model: val("modelSize"),
       image_mode: val("defMode"),
+      auto_layout: checked("autoLayout"),
       color_policy: val("defColor"),
       ocr_dpi: num("ocrDpi"),
       target_mb: num("sizeTarget"),
@@ -779,6 +781,9 @@ function draw() {
           esc(badge) +
           "</span>" +
           (ready && !j.trashed ? download(j, "pdf", "PDF") : "") +
+          (ready && !j.trashed && j.archive?.toLowerCase().endsWith(".7z")
+            ? '<span class="desktop">' + download(j, "original-archive", "Original .7z") + "</span>"
+            : "") +
           '<button class="quiet" title="Actions">•••</button></div>'
         );
       })

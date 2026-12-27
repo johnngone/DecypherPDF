@@ -161,6 +161,173 @@ def test_page_analysis():
     )
     assert len(findings) == 1 and "10–11" in findings[0]["message"]
 
+    findings, _ = audit(
+        [{"lines": [{"text": "sample"}]}] * 4,
+        [
+            dict(f, folio=i, fingerprint=f"{k:03x}")
+            for k, i in enumerate([9, 11, 10, 12])
+        ],
+        [],
+    )
+    assert [finding["code"] for finding in findings] == ["order"]
+    assert "printed 11 then 10" in findings[0]["message"]
+
+
+def test_sheet_title_block_ignores_circuit_numbers():
+    from folderocr.smart import sheet_title_block
+
+    def line(text, quad):
+        return dict(text=text, quad=quad, origin="ocr", confidence=0.98)
+
+    marker = line("SH.NO.", [[529, 122], [528, 52], [548, 52], [549, 122]])
+    sheet = line("3", [[529, 31], [548, 31], [548, 45], [529, 45]])
+    circuit = line("9", [[155, 12], [166, 12], [166, 26], [155, 26]])
+    assert sheet_title_block([marker, sheet, circuit], 612, 792) == (90, 3)
+    assert sheet_title_block([marker, circuit], 612, 792) == (90, None)
+
+
+def test_contents_columns_link_to_matching_title():
+    from folderocr.smart import audit
+
+    def line(text, x, y, end):
+        return dict(text=text, quad=[[x, y], [end, y], [end, y+8], [x, y+8]])
+
+    feature = dict(headings=[], kind="text", ink=0.1, edge=False, rotation=0, folio=None)
+    contents = [line("TABLE OF CONTENTS", 190, 40, 350)]
+    for n, name in enumerate(["Brake Equipment", "Door Controls", "Electrical Diagrams"], 1):
+        contents += [line(name, 160, 80 + n*20, 300), line(str(n), 475, 80+n*20, 484)]
+    records = [
+        dict(lines=contents, size_pt=[612, 792]),
+        dict(lines=[line("BRAKE EQUIPMENT", 150, 60, 280)], size_pt=[612, 792]),
+    ]
+    findings, toc = audit(records, [
+        dict(feature, fingerprint="1"), dict(feature, fingerprint="2", folio=1)
+    ], [])
+    assert not findings
+    assert toc == [[1, "Contents", 1], [1, "Brake Equipment", 2]]
+
+
+def test_orientation_inherits_only_with_support_from_matching_sheets():
+    from folderocr.smart import orient_sequence
+
+    def sheet(turn, votes, size=(612, 792)):
+        return dict(rotation=turn, possible_rotation=0, orientation_votes=votes, size=size)
+
+    upside_down = [0, 0, 6, 0]
+    ambiguous = sheet(0, [0, 0, 1, 0])
+    upright = sheet(0, [4, 0, 0, 0])
+    wide_plate = sheet(0, [0, 0, 0, 0], (1008, 612))
+    sheets = [sheet(180, upside_down), ambiguous, sheet(180, upside_down), upright, wide_plate]
+    orient_sequence(sheets)
+    assert [p["rotation"] for p in sheets] == [180, 180, 180, 0, 0]
+    assert ambiguous["rotation_from_sequence"]
+
+
+def test_bundle_navigation_keeps_authored_bookmarks():
+    from folderocr.smart import bundle_navigation
+
+    members = [
+        dict(name="Document_261221_174200.pdf", count=3),
+        dict(name="User title.pdf", count=2),
+    ]
+    authored = [2, "Authored bookmark", 5, {"kind": 1}]
+    source = [[1, "Document_261221_174200", 1], [1, "User title", 4], authored]
+    suggestions = [[1, "Brake equipment", 1], [1, "Parts list", 2], [1, "Ignore", 5]]
+    outline, verify = bundle_navigation(source, suggestions, members, [{}] * 5, [{}] * 5)
+    assert outline == [[1, "Brake equipment", 1], [2, "Parts list", 2], source[1], authored]
+    assert verify == {"Brake equipment", "Parts list"}
+
+
+def test_crop_maps_scanner_backing_into_a_rotated_preview():
+    import numpy as np
+    from folderocr.assembly import trim_surround
+
+    raster = np.full((300, 400), 255, dtype=np.uint8)
+    raster[:, 80:] = 200
+    record = {
+        "lines": [{"text": "Text", "quad": [[110, 30], [185, 30], [185, 45], [110, 45]]}],
+        "added_lines": [],
+        "source_to_output": np.eye(3).tolist(),
+    }
+    with fitz.open() as scans, fitz.open() as output:
+        p = scans.new_page(width=400, height=300)
+        p.insert_image(p.rect, pixmap=fitz.Pixmap(fitz.csGRAY, 400, 300, raster.tobytes(), False))
+        output.insert_pdf(scans)
+        page = output[0]
+        page.set_rotation(90)
+        region, revised = trim_surround(page, p, record, light=True)
+        assert region[0] == 0 and 0.17 < region[1] <= 0.20
+        assert page.rotation == 90 and page.rect.width == 300
+        assert revised["source_to_output"][0][2] < -68
+
+
+def test_missing_source_placeholder_is_flagged_instead_of_duplicate():
+    from folderocr.smart import audit
+
+    feature = dict(headings=[], kind="text", ink=0.1, edge=False, rotation=0,
+                   folio=None, fingerprint="a")
+    records = [
+        {"lines": [{"text": "Missing source page"}, {"text": "1-B-1"}]}
+    ] * 2
+    findings, _ = audit(records, [feature] * 2, [])
+    assert [item["code"] for item in findings] == ["source_placeholder"] * 2
+    assert all("printed page 1-B-1" in item["message"] for item in findings)
+
+
+def test_verified_assembly_keeps_bookmarks_and_source_map():
+    from folderocr.assembly import assemble_verified
+
+    with fitz.open() as output, fitz.open() as original:
+        records = []
+        for n in (9, 11, 10, 12):
+            for doc in (output, original):
+                doc.new_page().insert_text((50, 70), str(n))
+            records.append({"lines": [{"text": str(n)}]})
+        output.set_toc([[1, "Printed page 11", 2]])
+        analysis = {
+            "features": [
+                {"folio_confidence": 0.98, "publication": "GEI-85184"} for _ in records
+            ],
+            "findings": [
+                {"page": 2, "paired_page": 3, "suggested_swap": True, "code": "order"}
+            ],
+        }
+        results = assemble_verified(
+            output, original, records, analysis, lambda **kw: None, lambda: None
+        )
+        assert [p.get_text().strip() for p in output] == ["9", "10", "11", "12"]
+        assert output.get_toc() == [[1, "Printed page 11", 3]]
+        assert analysis["source_groups"] == [[1], [3], [2], [4]]
+        assert [r["lines"][0]["text"] for r in results] == ["9", "10", "11", "12"]
+
+
+def test_assistant_scope_and_local_commands():
+    from folderocr.assistant import (
+        READ_ACTIONS,
+        allowed_actions,
+        simple_edit,
+        tool_spec,
+    )
+
+    assert simple_edit("Please rotate page 8 by 90 degrees counterclockwise.", 1) == {
+        "action": "rotate",
+        "page": 8,
+        "angle": 270,
+    }
+    assert simple_edit("Swap PDF pages 5 and 4", 1) == {
+        "action": "move",
+        "page": 5,
+        "to": 4,
+    }
+    assert simple_edit("Do not rotate page 8 by 90 degrees", 1) is None
+    assert allowed_actions("How do I delete PDF page 3?") == READ_ACTIONS
+    assert (
+        "trash"
+        not in tool_spec(allowed_actions("Add a bookmark on page 4"))["function"][
+            "parameters"
+        ]["properties"]["action"]["enum"]
+    )
+
 
 def test_smart_text_image():
     from folderocr.smart import candidate
@@ -216,6 +383,8 @@ def test_assistant_scope_and_budget(paths, studio, monkeypatch):
 
     client, db = studio
     job, url = ingest(paths, studio)
+    atlas = client.get(url + "/overview?first=1&rev=0")
+    assert atlas.status_code == 200 and atlas.headers["content-type"] == "image/png"
 
     def provider(a, route, payload):
         assert route == "chat/completions"
@@ -248,7 +417,7 @@ def test_assistant_scope_and_budget(paths, studio, monkeypatch):
         "page": 1,
         "rev": 0,
         "scope": "page",
-        "message": "Rotate this page 180 degrees",
+        "message": "Rotate the pictured inspection sheet so it faces upright",
     }
     result = client.post(url + "/chat", json=prompt)
     assert result.status_code == 200, result.text
@@ -289,5 +458,7 @@ def test_stitch_matches_only_shared_edge():
     left, right = plate.crop((0, 0, 960, 600)), plate.crop((640, 0, 1600, 600))
     joined = stitch(left, right)
     assert joined.size == plate.size and joined.tobytes() == plate.tobytes()
+    rotated = stitch(left, right.rotate(180))
+    assert all(abs(a - b) <= 3 for a, b in zip(rotated.size, plate.size))
     with pytest.raises(ValueError):
         stitch(left, left)

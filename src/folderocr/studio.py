@@ -15,6 +15,7 @@ from . import assistant as ai
 from . import editions as ed
 from .config import Profile
 from .files import SUPPORTED, contained, fingerprint, sha256
+from .layout import contact_sheet, evidence
 from .naming import safe_value
 
 PREFIX = "/api/v1"
@@ -279,6 +280,23 @@ def install(app, service, get_job, original, lock):
                     headers={"Cache-Control": "private, max-age=300"},
                 )
 
+    @app.get(DOC + "/overview")
+    def overview(job_id: str, first: int = 1, rev: int | None = None):
+        with lock:
+            root, job, state = opened(job_id, rev)
+            rows = ed.current(state)["rows"]
+            if not 1 <= first <= len(rows):
+                raise ValueError("Page outside document")
+            numbers = range(first, min(first + 24, len(rows) + 1))
+            png = contact_sheet(
+                lambda n: ed.page_pdf(root, state, job, rows[n - 1]), numbers
+            )
+        return Response(
+            png,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+
     @app.post(DOC + "/attach")
     def attach(
         job_id: str,
@@ -372,40 +390,50 @@ def install(app, service, get_job, original, lock):
                 dict(role=m["role"], content=m["content"]) for m in s["messages"][-6:]
             ]
             info = {k: context[k] for k in ("outline", "notes", "findings")}
-            if body.get("scope") != "document":
+            whole = body.get("scope") == "document"
+            if not whole:
                 info = {
                     "notes": [m for m in info["notes"] if m["page"] == n],
                     "findings": [m for m in info["findings"] if m["page"] == n],
                 }
             image = None
+            image_pages = None
             if body.get("image"):
-                d, p = ed.page_pdf(root, s, job, row, True)
-                with d:
-                    clip = (
-                        ed.rect(p, ed.source_rect(row, ed.valid_rect(body["rect"])))
-                        if body.get("rect")
-                        else ed.rect(p, row["region"])
+                if whole:
+                    first = max(1, min(n - 5, len(v["rows"]) - 11))
+                    image_pages = list(
+                        range(first, min(first + 12, len(v["rows"]) + 1))
                     )
-                    image = p.get_pixmap(
-                        matrix=ed.fitz.Matrix(
-                            1500 / max(clip.width, clip.height),
-                            1500 / max(clip.width, clip.height),
-                        ),
-                        clip=clip,
-                    ).tobytes("png")
+                    image = contact_sheet(
+                        lambda i: ed.page_pdf(root, s, job, row_at(s, i)),
+                        image_pages,
+                        small=True,
+                    )
+                else:
+                    d, p = ed.page_pdf(root, s, job, row, True)
+                    with d:
+                        clip = (
+                            ed.rect(p, ed.source_rect(row, ed.valid_rect(body["rect"])))
+                            if body.get("rect")
+                            else ed.rect(p, row["region"])
+                        )
+                        zoom = 1500 / max(clip.width, clip.height)
+                        image = p.get_pixmap(
+                            matrix=ed.fitz.Matrix(zoom, zoom), clip=clip
+                        ).tobytes("png")
 
             def excerpt(i):
                 d, p = ed.page_pdf(root, s, job, row_at(s, i))
                 with d:
+                    visible = ed.lines_for(p)
                     text = [
-                        line["text"]
-                        for line in ed.lines_for(p)
-                        if line["origin"] != "native"
+                        line["text"] for line in visible if line["origin"] != "native"
                     ]
                     return dict(
                         page=i,
                         hidden=list(enumerate(text))[:100],
                         text=p.get_text()[:2500] if not text else "",
+                        layout=next(iter(evidence([(i, context["pages"][i - 1])]))),
                     )
 
             prompt = (
@@ -413,42 +441,99 @@ def install(app, service, get_job, original, lock):
                 + json.dumps(info)[:5500]
                 + json.dumps(excerpt(n))[:6500]
             )
-            if body.get("scope") == "document":
-                prompt += json.dumps(
-                    [
-                        (i, f["headings"][:2])
-                        for i, r in enumerate(context["pages"], 1)
-                        if (f := r["info"]).get("headings")
-                    ]
-                )[:6000]
-        reply = ai.complete(paths, db, job, prompt, history, image)
-        op = reply.get("operation") or {}
-        if op.get("action") in ("search", "inspect"):
+            if whole:
+                count = len(context["pages"])
+                # Include both ends, the current neighborhood and evenly spaced samples.
+                picks = {1, count, *range(max(1, n - 4), min(n + 4, count) + 1)}
+                picks.update(round(1 + i * (count - 1) / 19) for i in range(20))
+                prompt += (
+                    "\nLayout map sample (page coordinates in percent): "
+                    + json.dumps(
+                        evidence(
+                            [(i, context["pages"][i - 1]) for i in sorted(picks)],
+                            headings_limit=1,
+                        )
+                    )
+                )
+                if image_pages:
+                    prompt += f"\nAttached contact sheet contains PDF pages {image_pages[0]} to {image_pages[-1]} only."
+        allowed = ai.allowed_actions(question)
+        direct = ai.simple_edit(question, n) if not image else None
+        reply = (
+            dict(
+                role="assistant",
+                content="Ready to apply this edit to the draft.",
+                operation=direct,
+            )
+            if direct
+            else ai.complete(paths, db, job, prompt, history, image, allowed=allowed)
+        )
+        exchanges = []
+        for step in range(2):
+            op = reply.get("operation") or {}
+            if op.get("action") not in ai.READ_ACTIONS:
+                break
             with lock:
+                opened(job_id, body["rev"])
                 if op["action"] == "inspect":
-                    data = excerpt(op["page"])
+                    data = (
+                        excerpt(op["page"])
+                        if 1 <= op["page"] <= len(v["rows"])
+                        else {
+                            "error": f"Choose a PDF page between 1 and {len(v['rows'])}."
+                        }
+                    )
                 else:
-                    query = (op.get("text") or "").casefold()
+                    query = " ".join((op.get("text") or "").split()).casefold()
                     data = []
-                    for i in range(1, len(v["rows"]) + 1):
-                        e = excerpt(i)
-                        t = json.dumps(e, ensure_ascii=False)
-                        where = t.casefold().find(query)
-                        if where >= 0:
-                            data.append([i, t[max(0, where - 120) : where + 260]])
-                        if len(data) >= 20:
-                            break
+                    if query:
+                        documents = {}
+                        from contextlib import ExitStack
+
+                        with ExitStack() as stack:
+                            for i, row in enumerate(v["rows"], 1):
+                                file = ed.asset(root, job, row)
+                                if file not in documents:
+                                    documents[file] = stack.enter_context(
+                                        ed.fitz.open(file)
+                                    )
+                                text = " ".join(
+                                    documents[file][row["index"]].get_text().split()
+                                )
+                                where = text.casefold().find(query)
+                                if where >= 0:
+                                    data.append(
+                                        [i, text[max(0, where - 120) : where + 260]]
+                                    )
+                                if len(data) >= 16:
+                                    break
+            protocol = reply.pop("_protocol", None)
+            if protocol:
+                exchanges.extend(
+                    [
+                        protocol,
+                        dict(
+                            role="tool",
+                            tool_call_id=protocol["tool_calls"][0]["id"],
+                            content=json.dumps(data, ensure_ascii=False)[:8000],
+                        ),
+                    ]
+                )
+            else:
+                prompt += "\nRead-only tool evidence: " + json.dumps(data)[:8000]
+            remaining = allowed if step == 0 else allowed - ai.READ_ACTIONS
             reply = ai.complete(
                 paths,
                 db,
                 job,
-                prompt
-                + "\nTool evidence: "
-                + json.dumps(data)[:8000]
-                + "\nFinish the original request now. You can propose the requested edit, or answer from the evidence. Do not call search or inspect again.",
+                prompt,
                 history,
-                tools=True,
+                image,
+                tools=bool(remaining),
+                allowed=remaining,
+                continuation=exchanges,
             )
+        reply.pop("_protocol", None)
         if (reply.get("operation") or {}).get("action") in ("search", "inspect"):
             reply["operation"] = None
             if not reply["content"]:
@@ -457,7 +542,14 @@ def install(app, service, get_job, original, lock):
                 )
         with lock:
             root, job, s = opened(job_id, body["rev"])
-            if reply.get("operation"):
+            if op := reply.get("operation"):
+                destinations = [
+                    op[name] for name in ("page", "end", "to") if name in op
+                ]
+                if any(not 1 <= page <= len(v["rows"]) for page in destinations):
+                    raise ValueError(
+                        f"Choose a PDF page between 1 and {len(v['rows'])}."
+                    )
                 reply["revision"] = s["rev"] + 1
             s["messages"].extend([dict(role="user", content=question, page=n), reply])
             ed.save(root, s, db)

@@ -132,7 +132,9 @@ def init(paths, job, original):
                 name=Path(job["relative"]).name,
                 sha256=job["source_hash"],
                 path=str(dest),
-                count=job["total_pages"],
+                count=sum(map(len, analysis["source_groups"]))
+                if analysis.get("source_groups")
+                else job["total_pages"],
             )
         ]
     rows = []
@@ -150,6 +152,33 @@ def init(paths, job, original):
                     region=[0, 0, 1, 1],
                 )
             )
+    source_rows = rows
+    source_groups = analysis.get("source_groups")
+    if source_groups:
+        if sorted(n for group in source_groups for n in group) != list(
+            range(1, len(source_rows) + 1)
+        ):
+            raise ValueError("Invalid assembly source map")
+        rows = []
+        source_turns = analysis.get("source_turns", {})
+        for index, group in enumerate(source_groups):
+            primary = group[0] - 1
+            row = dict(
+                source_rows[primary],
+                index=index,
+                original=index + 1,
+                source_turn=source_turns.get(str(primary), 0),
+            )
+            if regions := analysis.get("source_regions"):
+                row["region"] = regions[index]
+            if len(group) == 2:
+                other = source_rows[group[1] - 1]
+                row.update(
+                    stitched=True,
+                    right_scan=[other["source"], other["number"]],
+                    more=[other["source"]],
+                )
+            rows.append(row)
     with fitz.open(job["outputs"]["pdf"]) as pdf:
         if len(rows) != len(pdf):
             raise ValueError("Source and output page counts differ")
@@ -157,7 +186,8 @@ def init(paths, job, original):
             [d, t, rows[n - 1]["id"]] for d, t, n in pdf.get_toc() if 0 < n <= len(rows)
         ]
         for row, page in zip(rows, pdf):
-            row["turn"] = row["source_turn"] = page.rotation
+            row["turn"] = page.rotation
+            row.setdefault("source_turn", page.rotation)
             row["size"] = [page.rect.width, page.rect.height]
         base = dict(
             rows=rows,
@@ -174,6 +204,8 @@ def init(paths, job, original):
     issues = analysis.get("findings", [])
     for issue in issues:
         issue.update(id=uid(), row=rows[issue["page"] - 1]["id"])
+        if paired := issue.pop("paired_page", None):
+            issue["peer"] = rows[paired - 1]["id"]
     state = dict(
         versions=[base],
         cursor=0,
@@ -202,7 +234,9 @@ def save(root, state, db):
         draft=state["cursor"] != state["published"],
         revision=state["rev"],
         finding_count=sum(
-            1 for i in state["findings"] if not i.get("status") and i["row"] in ids
+            1
+            for i in state["findings"]
+            if not i.get("status") and i["row"] in ids and i.get("level") == "warning"
         ),
         note_count=sum(not n.get("resolved") for n in state["notes"]),
     )
@@ -256,7 +290,10 @@ def describe(state):
             for n in state["notes"]
         ],
         findings=[
-            dict(f, page=ids[f["row"]]) for f in state["findings"] if f["row"] in ids
+            dict(f, page=ids[f["row"]])
+            for f in state["findings"]
+            if f["row"] in ids
+            and (not f.get("peer") or ids.get(f["peer"]) == ids[f["row"]] + 1)
         ],
         messages=state["messages"],
         metadata=v["metadata"],
@@ -411,6 +448,15 @@ def read_scan(page, dpi=600, clip=None):
 
 
 def stitch(first, second):
+    from .plates import registered_plate
+
+    try:
+        return stitch_translated(first, second)
+    except ValueError:
+        return registered_plate(first, second)
+
+
+def stitch_translated(first, second):
     """Estimate translation from a shared scan edge. Reject weak or ambiguous pairs."""
     if first.height > first.width * 4:
         raise ValueError("Rotate both scans for horizontal overlap first")
@@ -887,6 +933,8 @@ def recheck(root, state, job):
     state["findings"] = []
     for f in found:
         key = rows[f["page"] - 1]["id"]
+        if paired := f.pop("paired_page", None):
+            f["peer"] = rows[paired - 1]["id"]
         previous = old.get((key, f["code"], f["message"]), {})
         state["findings"].append(
             dict(
@@ -897,6 +945,16 @@ def recheck(root, state, job):
             )
         )
     for (key, code, message), f in old.items():
+        if (
+            code == "plate_pair"
+            and key in positions
+            and positions.get(f.get("peer")) == positions[key] + 1
+            and all(
+                row["asset"] == "base"
+                for row in rows[positions[key] - 1 : positions[key] + 1]
+            )
+        ):
+            state["findings"].append(f)
         if (
             code
             in ("recognition", "rotation", "detail", "mask", "images", "codec", "size")
@@ -944,7 +1002,10 @@ def finalize(paths, db, root):
         archive_hash=sha256(Path(job["archive"])),
         revision=state["rev"],
         draft=False,
-        finding_count=sum(not f.get("status") for f in describe(state)["findings"]),
+        finding_count=sum(
+            not f.get("status") and f.get("level") == "warning"
+            for f in describe(state)["findings"]
+        ),
         total_pages=len(current(state)["rows"]),
         output_bytes=pdf.stat().st_size,
     )

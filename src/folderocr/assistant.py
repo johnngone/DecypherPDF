@@ -10,6 +10,8 @@ import time
 import urllib.request
 import urllib.error
 from typing import Literal
+import copy
+import re
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
@@ -214,8 +216,76 @@ TOOL = {
     },
 }
 
+READ_ACTIONS = {"search", "inspect"}
+FILE_ACTIONS = {"rename", "move_file", "trash", "clear_logs", "clear_previews"}
 
-def complete(paths, db, job, prompt, history=(), image=None, tools=True):
+
+def allowed_actions(question):
+    actions = set(TOOL["function"]["parameters"]["properties"]["action"]["enum"])
+    if not re.search(
+        r"\b(?:rotate|turn|move|swap|reorder|remove|delete|duplicate|add|insert|edit|fix|correct|"
+        r"crop|stitch|join|split|rerun|restore|recompress|bookmark|annotate|rename|trash|clear|set)\b",
+        question,
+        re.I,
+    ) or re.match(
+        r"^\s*(?:how (?:would|do|can|should)|why|what|which|where|is there)\b",
+        question,
+        re.I,
+    ):
+        return READ_ACTIONS
+    if not re.search(
+        r"\b(?:rename|trash|clear|move\s+(?:the\s+)?file)\b", question, re.I
+    ):
+        actions -= FILE_ACTIONS
+    return actions
+
+
+def tool_spec(allowed):
+    tool = copy.deepcopy(TOOL)
+    if allowed is not None:
+        prop = tool["function"]["parameters"]["properties"]["action"]
+        prop["enum"] = [name for name in prop["enum"] if name in allowed]
+    return tool
+
+
+def simple_edit(question, viewed_page):
+    """Handle exact one-step commands without a provider round trip."""
+    q = re.sub(r"^please\s+", "", question.strip().lower()).rstrip(".!")
+    turn = re.fullmatch(
+        r"(?:rotate|turn)\s+(?:pdf\s+)?(?:page\s+(\d+)|(?:this|the current) page)"
+        r"\s+(?:by\s+)?(?:([-+]?(?:90|180|270))\s*(?:degrees?|°)?(?:\s+(clockwise|counterclockwise))?|upside down)",
+        q,
+    )
+    if turn:
+        angle = int(turn[2]) if turn[2] else 180
+        if turn[3] == "counterclockwise":
+            angle = -abs(angle)
+        return {
+            "action": "rotate",
+            "page": int(turn[1]) if turn[1] else viewed_page,
+            "angle": 90 if angle % 360 == 90 else 180 if angle % 360 == 180 else 270,
+        }
+    pair = re.fullmatch(r"swap (?:pdf )?pages?\s+(\d+)\s+(?:and|with)\s+(\d+)", q)
+    if pair:
+        first, second = sorted(map(int, pair.groups()))
+        if second == first + 1:
+            return {"action": "move", "page": second, "to": first}
+    return None
+
+
+def complete(
+    paths,
+    db,
+    job,
+    prompt,
+    history=(),
+    image=None,
+    tools=True,
+    *,
+    allowed=None,
+    continuation=(),
+    review=False,
+):
     a = load(paths)
     config = Assistant.model_validate(a["config"])
     if config.mode == "offline":
@@ -232,7 +302,6 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
         *history[-6:],
         dict(role="user", content=prompt),
     ]
-    approx = len(json.dumps(messages).encode()) // 3 + (1600 if image else 0)
     if image:
         messages[-1]["content"] = [
             dict(type="text", text=prompt),
@@ -243,15 +312,32 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
                 ),
             ),
         ]
-    payload = dict(model=config.model, messages=messages, max_tokens=1200)
+    messages.extend(continuation)
+    deepseek = urlsplit(config.url).hostname == "api.deepseek.com"
+    limit = 1800 if deepseek and review else 900
+    approx = (
+        len(json.dumps(messages, ensure_ascii=False).encode()) // 3
+        if not image
+        else (
+            len(prompt.encode()) // 3
+            + sum(len(str(item.get("content", ""))) // 3 for item in history[-6:])
+            + 2200
+        )
+    )
+    payload = dict(model=config.model, messages=messages, max_tokens=limit)
     if urlsplit(config.url).hostname == "api.openai.com":
         payload["max_completion_tokens"] = payload.pop("max_tokens")
     if tools:
-        payload.update(tools=[TOOL], tool_choice="auto")
-    if "api.deepseek.com" == urlsplit(config.url).hostname:
-        payload["thinking"] = {"type": "disabled"}
+        payload.update(tools=[tool_spec(allowed)], tool_choice="auto")
+        approx += len(json.dumps(payload["tools"]).encode()) // 3
+    if deepseek:
+        payload["thinking"] = {"type": "enabled" if review else "disabled"}
+        if review:
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["temperature"] = 0.15
     estimate = (
-        (approx * config.input_rate + 1200 * config.output_rate) / 1e6
+        (approx * config.input_rate + limit * config.output_rate) / 1e6
         if config.mode == "cloud"
         else 0
     )
@@ -278,7 +364,7 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
         msg = result["choices"][0]["message"]
         usage = result.get("usage") or {}
         inp = usage.get("prompt_tokens", approx)
-        out = usage.get("completion_tokens", 1200)
+        out = usage.get("completion_tokens", limit)
         cost = (
             (inp * config.input_rate + out * config.output_rate) / 1e6
             if config.mode == "cloud"
@@ -288,6 +374,7 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
             con.execute("UPDATE spending SET amount=? WHERE rowid=?", (cost, rid))
         calls = msg.get("tool_calls") or []
         op = None
+        protocol = None
         if calls:
             f = calls[0]["function"]
             if f["name"] != "document":
@@ -295,10 +382,24 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
             op = Action.model_validate_json(f["arguments"]).model_dump(
                 exclude_none=True
             )
+            if allowed is not None and op["action"] not in allowed:
+                raise ValueError(
+                    "The provider proposed an action outside the requested scope."
+                )
+            if op["action"] in READ_ACTIONS and calls[0].get("id"):
+                protocol = {
+                    "role": "assistant",
+                    "content": msg.get("content"),
+                    "tool_calls": [calls[0]],
+                }
+        content = msg.get("content") or ""
+        if not content and not op:
+            content = "The provider returned no usable answer. Try a narrower page range or a specific question."
         return dict(
             role="assistant",
-            content=msg.get("content") or "",
+            content=content,
             operation=op,
+            **({"_protocol": protocol} if protocol else {}),
             usage=dict(input=inp, output=out, cost=cost, estimated=not bool(usage)),
         )
     except (KeyError, TypeError, IndexError):
@@ -306,6 +407,8 @@ def complete(paths, db, job, prompt, history=(), image=None, tools=True):
 
 
 def investigate(paths, db, job, records, analysis):
+    from .layout import evidence
+
     a = load(paths)["config"]
     if not a["automatic"] or a["mode"] == "offline":
         return
@@ -313,6 +416,16 @@ def investigate(paths, db, job, records, analysis):
     if not uncertain and analysis["toc"]:
         return
     pages = sorted({1, *[item["page"] for item in uncertain]})
+    neighbors = {
+        nearby
+        for page in pages
+        for nearby in (page - 1, page, page + 1)
+        if 1 <= nearby <= len(records)
+    }
+    page_map = evidence(
+        [(n, {"info": analysis["features"][n - 1]}) for n in sorted(neighbors)],
+        headings_limit=1,
+    )
     excerpts = [
         (n, " ".join(line["text"] for line in records[n - 1]["lines"][:12])[:450])
         for n in pages
@@ -322,9 +435,14 @@ def investigate(paths, db, job, records, analysis):
             paths,
             db,
             job,
-            "Suggest corrections to ambiguous headings, bookmarks and warnings only. Give page evidence and a suggested filename if identifiable.\\n"
-            + json.dumps([uncertain, excerpts]),
+            "Review the local warnings and suggest corrections to ambiguous headings or bookmarks. "
+            "Use page order, geometry and printed page labels together. A draw-up or foldout can carry sideways labels while the sheet is upright. "
+            "Do not infer an absent page or a safe stitch solely from OCR. Cite the PDF page and suggest a filename only if identifiable.\n"
+            + json.dumps(
+                {"warnings": uncertain, "layout": page_map, "ocr_excerpts": excerpts}
+            ),
             tools=False,
+            review=True,
         )
     except Exception:
         msg = dict(

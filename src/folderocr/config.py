@@ -69,6 +69,7 @@ class Profile(StrictModel):
     orientation: bool = True
     existing_text: Literal["replace", "skip", "rebuild"] = "replace"
     smart: bool = False
+    auto_layout: bool = True
     color_policy: Literal["auto", "preserve", "mono"] = "auto"
     target_mb: int = Field(default=0, ge=0)
     image_mode: Literal["preserve", "lossless", "custom"] = "preserve"

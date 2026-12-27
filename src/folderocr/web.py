@@ -133,7 +133,13 @@ def create_app(paths: Paths | None = None, background=True):
     def page_record(job, number):
         if number < 1 or number > job["total_pages"]:
             raise HTTPException(404, "Page not found")
-        checkpoint = paths.work / job["id"] / f"page-{number:06}.json"
+        work = paths.work / job["id"]
+        assembled = work / "assembled-pages.json"
+        if job["state"] == "completed" and assembled.is_file():
+            records = json.loads(assembled.read_text(encoding="utf8"))
+            if number <= len(records):
+                return records[number - 1]
+        checkpoint = work / f"page-{number:06}.json"
         if checkpoint.exists():
             return json.loads(checkpoint.read_text(encoding="utf-8"))
         output = job.get("outputs", {}).get("json")

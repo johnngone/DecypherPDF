@@ -314,7 +314,7 @@ async function loadSheet(el) {
     im.addEventListener("load", () => sharpen(im), { once: true });
     im.dataset.overlay = !src && m === "Overlay" ? "1" : "0";
     im.src = imageUrl(n, im.dataset.kind, 96, im.dataset.overlay === "1");
-    if (src && rawMode !== "source") {
+    if (src && (rawMode !== "source" || r.right)) {
       im.style.objectFit = "contain";
     } else if (src) {
       const [x, y, right, bottom] = r.region;
@@ -1043,10 +1043,56 @@ function rescan() {
       btn("Apply to draft", "attach()", "primary"),
   );
 }
+function overview(first = 24 * Math.floor((page - 1) / 24) + 1) {
+  const last = Math.min(first + 23, doc.pages.length);
+  show(
+    "Page overview · " + first + "–" + last,
+    '<div class="row">' +
+      (first > 1 ? btn("Previous 24", "overview(" + Math.max(1, first - 24) + ")") : "") +
+      (last < doc.pages.length
+        ? btn("Next 24", "overview(" + (first + 24) + ")")
+        : "") +
+      '</div><img id="contactSheet" class="contact-sheet" alt="Draft page thumbnails in PDF order" src="' +
+      base +
+      "/overview?first=" +
+      first +
+      "&amp;rev=" +
+      doc.rev +
+      '">',
+  );
+  $("contactSheet").onclick = (event) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const columns = 4,
+      rows = Math.ceil((last - first + 1) / columns);
+    const column = Math.min(
+      columns - 1,
+      Math.floor((columns * (event.clientX - bounds.x)) / bounds.width),
+    );
+    const row = Math.min(
+      rows - 1,
+      Math.floor((rows * (event.clientY - bounds.y)) / bounds.height),
+    );
+    const n = first + row * columns + column;
+    if (n <= last) {
+      modal.close();
+      jump(n);
+    }
+  };
+}
+
+function swapReviewPair(index) {
+  const finding = doc.findings[index];
+  if (!finding?.suggested_swap) return;
+  if (confirm(finding.message + "\n\nSwap these pages in the draft?")) {
+    edit({action: "move", page: finding.page + 1, to: finding.page});
+  }
+}
+
 function toolsMenu() {
   show(
     "Document tools",
     '<div class="row">' +
+      btn("Page overview", "overview()") +
       btn("Bookmarks", "bookmarks()") +
       btn("Versions", "versions()") +
       btn("Attach scan", "rescan()") +
@@ -1281,7 +1327,12 @@ function renderSide() {
                   "Inspect",
                   "focusPage(" + f.page + ');setMode("OCR only")',
                 ) +
-                btn("Fix", "focusPage(" + f.page + ");toolsMenu()") +
+                (f.code === "plate_pair"
+                  ? btn("Review pair", "overview(" + f.page + ")")
+                  : btn("Fix", "focusPage(" + f.page + ");toolsMenu()")) +
+                (f.suggested_swap
+                  ? btn("Swap in draft", "swapReviewPair(" + i + ")")
+                  : "") +
                 btn("Ask", "investigate(" + i + ")") +
                 (f.status
                   ? btn("Reopen", "decision(" + i + ',"")')
@@ -1379,7 +1430,11 @@ function renderSide() {
         btn("Attach scan", "rescan()") +
         "</div>" +
         (a.images || a.mode === "local"
-          ? check("share", "Include source preview or crop", false)
+          ? check(
+              "share",
+              "Include image (document scope sends up to 12 nearby pages)",
+              false,
+            )
           : "") +
         '<textarea id="ask" placeholder="Ask about this page…" oninput="chatText=this.value">' +
         esc(chatText) +
