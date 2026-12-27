@@ -1,4 +1,4 @@
-"""decypherPDF's document API. State transitions are revision-checked on the server."""
+"""DecypherPDF's document API. State transitions are revision-checked on the server."""
 
 import hmac
 import json
@@ -52,7 +52,7 @@ def install(app, service, get_job, original, lock):
     @app.get("/login")
     def login_page():
         return HTMLResponse(
-            '<title>decypherPDF</title><form method=post style="margin:18vh auto;width:310px;font:16px system-ui"><h1>decypherPDF</h1><input style="padding:12px" type=password name=password autofocus required> <button style="padding:12px">Sign in</button></form>'
+            '<title>DecypherPDF</title><form method=post style="margin:18vh auto;width:310px;font:16px system-ui"><h1>DecypherPDF</h1><input style="padding:12px" type=password name=password autofocus required> <button style="padding:12px">Sign in</button></form>'
         )
 
     @app.post("/login")

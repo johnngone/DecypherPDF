@@ -884,7 +884,7 @@ def publish(paths, root, state, job, db):
         sha256(pdf) != job["published_hashes"]["pdf"]
         or sha256(archive) != job["archive_hash"]
     ):
-        raise ValueError("Outputs changed outside decypherPDF")
+        raise ValueError("Outputs changed outside DecypherPDF")
     base = root / "base.pdf"
     if not base.exists():
         verified_copy(pdf, base, job["published_hashes"]["pdf"])
@@ -950,7 +950,7 @@ def relocate(paths, db, job, name, subfolder, trash=False, restore=False):
         sha256(old[0]) != job["published_hashes"]["pdf"]
         or sha256(old[1]) != job["archive_hash"]
     ):
-        raise ValueError("File modified outside decypherPDF")
+        raise ValueError("File modified outside DecypherPDF")
     changed = []
     try:
         for a, b in zip(old, dest):

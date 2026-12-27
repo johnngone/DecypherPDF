@@ -1,10 +1,10 @@
 {
-  "name": "decypherPDF",
-  "short_name": "decypherPDF",
+  "name": "DecypherPDF",
+  "short_name": "DecypherPDF",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
-  "theme_color": "#ffffff",
+  "background_color": "#faf6fa",
+  "theme_color": "#40163b",
   "icons": [
     {
       "src": "/static/icon-192.png?v=f2339e3bab3d",

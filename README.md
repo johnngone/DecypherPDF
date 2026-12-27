@@ -1,8 +1,8 @@
-# decypherPDF
+# DecypherPDF
 
-<img src="src/folderocr/static/logo.svg" width="64" alt="decypherPDF icon">
+<img src="src/folderocr/static/logo.svg" width="64" alt="DecypherPDF icon">
 
-decypherPDF turns scanned manuals into searchable PDFs and verified archives of the original scans. It runs locally. A document assistant is optional and off by default.
+DecypherPDF turns scanned manuals into searchable PDFs and verified archives of the original scans. It runs locally. A document assistant is optional and off by default.
 
 This is a separate application built from the RapidOCR PDF Pipeline processing engine. Use a new set of folders and a separate database. The Python package name `folderocr` and the `FOLDER_OCR_*` environment variables are retained for compatibility with the worker processes.
 
@@ -12,9 +12,9 @@ Use a trusted network. The service opens on port 18081. Set a password in **Sett
 
 1. Choose four separate writable folders. The Compose defaults use `folders/input`, `folders/output`, `folders/originals` and `folders/data`. On Linux, create them under the account chosen for PUID and PGID and adjust those values in `compose.yaml` to match.
 2. Run `docker compose up -d --build`. The first build downloads and verifies the OCR models. No provider account is required.
-3. Open [decypherPDF](http://localhost:18081). Drop in a test PDF and open its entry in History.
+3. Open [DecypherPDF](http://localhost:18081). Drop in a test PDF and open its entry in History.
 
-**Use copies for the watch folder.** After the output is written and the archive is verified, decypherPDF removes the unchanged input from the watch folder. It leaves a changed input in place for another job. Browser uploads work on server-side copies.
+**Use copies for the watch folder.** After the output is written and the archive is verified, DecypherPDF removes the unchanged input from the watch folder. It leaves a changed input in place for another job. Browser uploads work on server-side copies.
 
 | Mount | Contents |
 | --- | --- |

@@ -4,7 +4,7 @@ import os
 
 def main():
     parser = argparse.ArgumentParser(
-        description="decypherPDF and watched-folder service"
+        description="DecypherPDF and watched-folder service"
     )
     parser.add_argument(
         "--root", help="Local development root containing the four folders"

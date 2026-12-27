@@ -90,12 +90,12 @@ def main():
     (target / "site.webmanifest").write_text(
         json.dumps(
             {
-                "name": "decypherPDF",
-                "short_name": "decypherPDF",
+                "name": "DecypherPDF",
+                "short_name": "DecypherPDF",
                 "start_url": "/",
                 "display": "standalone",
-                "background_color": "#ffffff",
-                "theme_color": "#ffffff",
+                "background_color": "#faf6fa",
+                "theme_color": "#40163b",
                 "icons": [
                     {
                         "src": f"/static/icon-{size}.png?v={version}",

@@ -6,11 +6,12 @@
     14px/1.5 "Segoe UI",
     system-ui,
     sans-serif;
-  color: #192f40;
-  --ink: #123342;
-  --green: #087768;
-  --line: #dae2e7;
-  --pale: #eff5f5;
+  color: #322038;
+  --ink: #40163b;
+  --accent: #f96302;
+  --accent-text: #a83700;
+  --line: #e8ddea;
+  --pale: #f4edf5;
   --side: 352px;
 }
 body {
@@ -19,10 +20,10 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #f4f7f8;
+  background: #faf6fa;
 }
 a {
-  color: var(--green);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover {
@@ -36,7 +37,7 @@ select,
   color: inherit;
   font: inherit;
   border-radius: 8px;
-  border: 1px solid #cfdade;
+  border: 1px solid #dfd1e2;
   padding: 8px 12px;
   background: #fff;
   min-width: 0;
@@ -54,7 +55,7 @@ button,
 }
 button:hover,
 .btn:hover {
-  background: #edf5f4;
+  background: #f5edf7;
   text-decoration: none;
 }
 button:disabled {
@@ -63,21 +64,21 @@ button:disabled {
 }
 button.primary,
 .btn.primary {
-  background: var(--green);
-  color: white;
+  background: var(--accent);
+  color: #241024;
   border-color: transparent;
 }
 .primary:hover {
   filter: brightness(0.9);
 }
 input[type="checkbox"] {
-  accent-color: var(--green);
+  accent-color: var(--accent);
   width: 16px;
   height: 16px;
   vertical-align: middle;
 }
 :focus-visible {
-  outline: 3px solid #55b8aa;
+  outline: 3px solid var(--accent);
   outline-offset: 1px;
 }
 label {
@@ -101,8 +102,8 @@ button.quiet,
   background: transparent;
 }
 .soft {
-  color: var(--green);
-  background: #eaf4f2;
+  color: var(--accent-text);
+  background: #f9eee7;
 }
 .quiet:hover {
   background: var(--pale);
@@ -131,14 +132,14 @@ h3 {
   font-size: 12px;
   letter-spacing: 1.25px;
   text-transform: uppercase;
-  color: #526879;
+  color: #654d67;
   margin: 25px 0 12px;
 }
 p,
 small,
 footer,
 .muted {
-  color: #647586;
+  color: #6f5b73;
   font-size: 13px;
 }
 p {
@@ -203,9 +204,6 @@ header {
   gap: 0;
   font-weight: 650;
 }
-.brand span {
-  color: #89ecd1;
-}
 .brand img {
   margin-right: 7px;
 }
@@ -221,12 +219,12 @@ header {
   background: #ffffff18;
 }
 .online {
-  color: #daeeec;
+  color: #f3e4f1;
   font-size: 13px;
 }
 .online:before {
   content: "";
-  background: #68dfba;
+  background: #ffab76;
   margin-right: 8px;
   border-radius: 50%;
   display: inline-block;
@@ -273,17 +271,17 @@ main {
   width: 100%;
   padding: 28px 8px;
   margin: 18px 0 2px;
-  background: #f1faf7;
-  border: 1.5px dashed #82bdb4;
+  background: #fff5ee;
+  border: 1.5px dashed #d98862;
   flex-direction: column;
-  color: var(--green);
+  color: var(--accent-text);
   gap: 5px;
   border-radius: 12px;
 }
 #drop svg {
   width: 45px;
   height: 45px;
-  background: #d9f3eb;
+  background: #ffebdf;
   border-radius: 12px;
   padding: 10px;
   margin-bottom: 6px;
@@ -298,13 +296,13 @@ main {
 #drop span {
   padding: 6px 16px;
   background: white;
-  border: 1px solid #b9d8d3;
+  border: 1px solid #e8bdab;
   border-radius: 7px;
   margin-top: 10px;
 }
 #drop:hover,
 #drop.drag {
-  background: #dcf4ed;
+  background: #ffe7d9;
 }
 .home aside h3 {
   border-top: 1px solid var(--line);
@@ -314,7 +312,7 @@ main {
   margin: 10px 0;
 }
 .deliver svg {
-  color: var(--green);
+  color: var(--accent-text);
 }
 .top {
   padding: 20px 24px 10px;
@@ -353,8 +351,8 @@ nav button {
   font-size: 13px;
 }
 nav button.on {
-  border-color: var(--green);
-  color: var(--green);
+  border-color: var(--accent-text);
+  color: var(--accent-text);
 }
 nav button span {
   font-size: 11px;
@@ -363,7 +361,7 @@ nav button span {
   padding: 1px 6px;
 }
 nav button.on span {
-  background: #d9f3ea;
+  background: #ffe6d8;
 }
 #history,
 #feed {
@@ -406,8 +404,8 @@ nav button.on span {
   font-size: 12px;
   border-radius: 6px;
   padding: 4px 9px;
-  background: #e0f4ec;
-  color: #096856;
+  background: #ffedde;
+  color: #963600;
   font-weight: 600;
   display: inline-block;
 }
@@ -426,7 +424,7 @@ nav button.on span {
 progress {
   height: 7px;
   display: block;
-  accent-color: var(--green);
+  accent-color: var(--accent);
   width: min(290px, 100%);
   margin-top: 6px;
 }
@@ -449,7 +447,7 @@ footer {
   width: 56px;
   height: 56px;
   stroke-width: 1;
-  color: #699494;
+  color: #aa795d;
 }
 .empty h2 {
   margin-top: 15px;
@@ -601,11 +599,11 @@ dialog #toast {
   content: "";
   width: 3px;
   height: 42px;
-  background: #93aab5;
+  background: #a993ad;
   border-radius: 2px;
 }
 #grip:hover {
-  background: #beebe2;
+  background: #efd9ed;
 }
 .tools {
   overflow: auto;
@@ -634,7 +632,7 @@ dialog #toast {
   border-left: 1px solid #bccad2;
 }
 .segment {
-  background: #dfe8ee;
+  background: #e9dbea;
   border-radius: 7px;
   padding: 3px;
   display: flex;
@@ -648,10 +646,10 @@ dialog #toast {
 .segment .on {
   background: white;
   box-shadow: 0 1px 4px #0001;
-  color: var(--green);
+  color: var(--accent-text);
 }
 .pages {
-  background: #dce4e8;
+  background: #e9ddeb;
   overflow: auto;
   flex: 1;
   position: relative;
@@ -696,8 +694,8 @@ dialog #toast {
   background: #f9c03522;
 }
 .drawing {
-  border: 2px solid #087768;
-  background: #38dbbc18;
+  border: 2px solid var(--accent);
+  background: #f9630218;
 }
 .side {
   background: white;
@@ -740,7 +738,7 @@ dialog #toast {
   white-space: pre-wrap;
 }
 .user {
-  background: #e6f5f0;
+  background: #f4e8f4;
   border-radius: 12px;
   margin-left: 25px;
   padding: 12px;
@@ -907,6 +905,7 @@ dialog #toast {
 .pages.panning .paper {
   cursor: grabbing;
 }
-.brand {
-  color: white;
+.brand, .brand:hover {
+  color: var(--accent);
+  gap: 0;
 }

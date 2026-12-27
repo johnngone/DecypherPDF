@@ -169,7 +169,7 @@ def main():
                 page.close()
             browser.close()
             assert not errors, errors
-            print("decypherPDF browser checks passed")
+            print("DecypherPDF browser checks passed")
     finally:
         server.should_exit = True
         thread.join(timeout=10)
