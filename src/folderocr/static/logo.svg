@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" role="img" aria-labelledby="title desc">
   <title id="title">DecypherPDF icon</title>
   <desc id="desc">An uppercase D with a folded page counter and a centered OCR scan line.</desc>
-  <path fill="#F96302" fill-rule="evenodd" d="M40 16 H184 A96 96 0 0 1 280 112 V208 A96 96 0 0 1 184 304 H40 Z     M96 60 H172 L232 120 V149 H96 Z     M96 171 H224 V208 A40 40 0 0 1 184 248 H96 Z     M64 149 H96 V171 H64 Z     M224 149 H256 V171 H224 Z     M170 81 L213 124 H170 Z" />
+  <path fill="#F96302" fill-rule="evenodd" d="M40 16 H184 A96 96 0 0 1 280 112 V208 A96 96 0 0 1 184 304 H40 Z     M96 60 H172 L232 120 V149 H96 Z     M96 171 H224 V208 A40 40 0 0 1 184 248 H96 Z     M64 149 H96 V171 H64 Z     M224 149 H256 V171 H224 Z     M170 84 L213 127 H170 Z" />
 </svg>
