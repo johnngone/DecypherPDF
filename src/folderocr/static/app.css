@@ -909,3 +909,5 @@ dialog #toast {
   color: var(--accent);
   gap: 0;
 }
+
+.placing-text .processed .paper { cursor: crosshair; }

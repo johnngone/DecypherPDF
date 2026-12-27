@@ -414,10 +414,19 @@ def install(app, service, get_job, original, lock):
                 paths,
                 db,
                 job,
-                prompt + "\nTool evidence: " + json.dumps(data)[:8000],
+                prompt
+                + "\nTool evidence: "
+                + json.dumps(data)[:8000]
+                + "\nFinish the original request now. You can propose the requested edit, or answer from the evidence. Do not call search or inspect again.",
                 history,
-                tools=False,
+                tools=True,
             )
+        if (reply.get("operation") or {}).get("action") in ("search", "inspect"):
+            reply["operation"] = None
+            if not reply["content"]:
+                reply["content"] = (
+                    "I need a more specific page or search phrase to continue."
+                )
         with lock:
             root, job, s = opened(job_id, body["rev"])
             if reply.get("operation"):

@@ -113,6 +113,20 @@ def main():
                 page.wait_for_function("outPages.querySelector('img')?.naturalWidth>0")
                 page.wait_for_timeout(380)
                 page.screenshot(path=str(root / (mode + "-review.png")))
+                for view_mode in ("PDF", "OCR only", "Overlay"):
+                    page.get_by_text(view_mode, exact=True).click()
+                    page.locator("#outPages .paper").first.dblclick(
+                        position={"x": 35, "y": 65}
+                    )
+                    page.locator("#newText").wait_for()
+                    page.keyboard.press("Escape")
+                page.get_by_role("button", name="Tools", exact=False).click()
+                page.get_by_role("button", name="Add text", exact=True).click()
+                page.locator("#outPages .paper").first.click(
+                    position={"x": 35, "y": 65}
+                )
+                page.locator("#newText").wait_for()
+                page.keyboard.press("Escape")
                 page.get_by_text("OCR only", exact=True).click()
                 page.wait_for_selector("#outPages svg")
                 page.get_by_text("Overlay", exact=True).click()

@@ -355,7 +355,7 @@ function selectArea() {
 for (let v of scrolls) {
   v.addEventListener("pointerdown", (e) => {
     const el = e.target.closest(".paper");
-    if (!el || !selection) return;
+    if (!el || !selection || e.detail >= 2) return;
     if (rawMode !== "source" && v === scrolls[0])
       return toast("Align the full scan before selecting a region.");
     e.preventDefault();
@@ -392,6 +392,7 @@ for (let v of scrolls) {
   });
   v.addEventListener("pointerdown", (event) => {
     if (
+      placingText ||
       selection ||
       zoom <= 1 ||
       event.button !== 0 ||
@@ -420,41 +421,84 @@ for (let v of scrolls) {
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
   });
-  v.addEventListener("dblclick", (e) => {
-    const sheet = e.target.closest(".paper");
-    if (!sheet || selection || (v === scrolls[0] && rawMode !== "source"))
-      return;
-    const n = Number(sheet.dataset.n);
-    if (e.target.dataset.line !== undefined) {
-      correctLine(+e.target.dataset.line, e.target.textContent, n);
+  v.addEventListener("click", (event) => {
+    if (!placingText) return;
+    const sheet = event.target.closest(".paper");
+    if (!sheet || v !== scrolls[1]) return;
+    stopPlacingText();
+    addTextAt(sheet, event.clientX, event.clientY);
+  });
+  v.addEventListener("dblclick", (event) => {
+    const sheet = event.target.closest(".paper");
+    if (!sheet || placingText) return;
+    if (v === scrolls[0] && rawMode !== "source") {
+      toast("Double-click the Output page or switch the source to Align.");
       return;
     }
-    const bounds = sheet.getBoundingClientRect();
-    const x = Math.min(0.95, (e.clientX - bounds.left) / bounds.width);
-    const y = Math.min(0.96, (e.clientY - bounds.top) / bounds.height);
-    const rect = [x, y, Math.min(0.995, x + 0.6), Math.min(0.995, y + 0.03)];
-    show(
-      "Add text · page " + n,
-      field("newText", "Text", "") +
-        select(
-          "textLayer",
-          "Text layer",
-          { ocr: "Hidden searchable text", visible: "Visible PDF text" },
-          mode === "PDF" ? "visible" : "ocr",
-        ) +
-        btn(
-          "Apply to draft",
-          "edit({action:'add_text',page:" +
-            n +
-            ",rect:" +
-            JSON.stringify(rect) +
-            ",text:$('newText').value,visible:$('textLayer').value==='visible'})",
-          "primary",
-        ),
-    );
-    $("newText").focus();
+    if (selection) selectArea();
+    const line = event.target.closest("[data-line]");
+    if (line) {
+      correctLine(
+        Number(line.dataset.line),
+        line.textContent,
+        Number(sheet.dataset.n),
+      );
+      return;
+    }
+    addTextAt(sheet, event.clientX, event.clientY);
   });
 }
+
+let placingText = false;
+function stopPlacingText() {
+  placingText = false;
+  document.body.classList.remove("placing-text");
+}
+function placeText() {
+  if (selection) selectArea();
+  placingText = true;
+  document.body.classList.remove("sourceOnly");
+  document.body.classList.add("placing-text");
+  modal.close();
+  toast(
+    "Click the Output page where you want to add text. Press Escape to cancel.",
+  );
+}
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    stopPlacingText();
+    if (selection) selectArea();
+  }
+});
+
+function addTextAt(sheet, clientX, clientY) {
+  const n = Number(sheet.dataset.n);
+  const bounds = sheet.getBoundingClientRect();
+  const x = Math.min(0.95, (clientX - bounds.left) / bounds.width);
+  const y = Math.min(0.96, (clientY - bounds.top) / bounds.height);
+  const rect = [x, y, Math.min(0.995, x + 0.6), Math.min(0.995, y + 0.03)];
+  show(
+    "Add text · page " + n,
+    field("newText", "Text", "") +
+      select(
+        "textLayer",
+        "Text layer",
+        { ocr: "Hidden searchable text", visible: "Visible PDF text" },
+        mode === "PDF" ? "visible" : "ocr",
+      ) +
+      btn(
+        "Apply to draft",
+        "edit({action:'add_text',page:" +
+          n +
+          ",rect:" +
+          JSON.stringify(rect) +
+          ",text:$('newText').value,visible:$('textLayer').value==='visible'})",
+        "primary",
+      ),
+  );
+  $("newText").focus();
+}
+
 function correctLine(index, before, p) {
   show(
     "Correct OCR · page " + p,
@@ -628,6 +672,7 @@ function toolsMenu() {
       btn("Attach scan", "rescan()") +
       btn("Metadata", "metadata()") +
       btn("Save report", "report()") +
+      btn("Add text", "placeText()") +
       btn("Red annotation", "annotate()") +
       btn("Recheck", "edit({action:'recheck'})") +
       '</div><h3>Page range</h3><div class="row">' +
@@ -1099,7 +1144,8 @@ async function bootReview() {
     clearTimeout(delay);
     delay = setTimeout(() => {
       if (view()?.children.length) {
-        for (const pane of scrolls) sharpen(pane.children[page - 1]?.querySelector("img"));
+        for (const pane of scrolls)
+          sharpen(pane.children[page - 1]?.querySelector("img"));
       }
     }, 180);
   }).observe(document.querySelector(".pair"));
