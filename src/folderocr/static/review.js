@@ -258,7 +258,7 @@ function textSVG(data, w, h) {
   }
   return svg + "</svg>";
 }
-function imageUrl(n, kind, dpi) {
+function imageUrl(n, kind, dpi, overlay = false) {
   return (
     base +
     "/pages/" +
@@ -269,7 +269,8 @@ function imageUrl(n, kind, dpi) {
     doc.rev +
     "&dpi=" +
     dpi +
-    "&jpeg=true"
+    "&jpeg=true" +
+    (overlay ? "&overlay=true" : "")
   );
 }
 function sharpen(image) {
@@ -287,7 +288,12 @@ function sharpen(image) {
     if (image.isConnected && Number(image.dataset.dpi) === dpi)
       image.src = detail.src;
   };
-  detail.src = imageUrl(n, image.dataset.kind, dpi);
+  detail.src = imageUrl(
+    n,
+    image.dataset.kind,
+    dpi,
+    image.dataset.overlay === "1",
+  );
 }
 async function loadSheet(el) {
   if (el.dataset.loaded) return;
@@ -306,7 +312,8 @@ async function loadSheet(el) {
       : "output";
     im.dataset.dpi = 96;
     im.addEventListener("load", () => sharpen(im), { once: true });
-    im.src = imageUrl(n, im.dataset.kind, 96);
+    im.dataset.overlay = !src && m === "Overlay" ? "1" : "0";
+    im.src = imageUrl(n, im.dataset.kind, 96, im.dataset.overlay === "1");
     if (src && rawMode !== "source") {
       im.style.objectFit = "contain";
     } else if (src) {
@@ -594,7 +601,7 @@ function clearOCRSelection() {
 }
 
 function saveOCRTransform(line, text, quad) {
-  edit({
+  return edit({
     action: "correct",
     page: Number(line.closest(".paper").dataset.n),
     line: Number(line.dataset.line),
@@ -810,12 +817,20 @@ function selectOCRLine(line) {
       cancelTextDrag = null;
       delete sheet.dataset.textDrag;
       blip?.remove();
-      group.classList.remove("ocr-off-page");
-      line.classList.remove("ocr-off-page");
-      line.setAttribute("transform", transform);
-      group.setAttribute("transform", transform);
-      if (offPage) saveOCRTransform(line, "", null);
-      else if (quad) saveOCRTransform(line, line.textContent, quad);
+      const restorePreview = () => {
+        group.classList.remove("ocr-off-page");
+        line.classList.remove("ocr-off-page");
+        line.setAttribute("transform", transform);
+        group.setAttribute("transform", transform);
+      };
+      if (offPage || quad) {
+        saveOCRTransform(line, offPage ? "" : line.textContent, quad).catch(
+          (error) => {
+            restorePreview();
+            toast(error.message);
+          },
+        );
+      } else restorePreview();
     };
   };
 }
@@ -886,6 +901,11 @@ async function edit(op, confirmed = false, fromChat = false) {
     position = anchor();
   }
   const old = doc.pages[page - 1]?.id;
+  const textSheet =
+    ["add_text", "correct"].includes(op.action) && mode !== "PDF"
+      ? scrolls[1].querySelector('.paper[data-n="' + op.page + '"]')
+      : null;
+  const textMode = mode;
   modal.close();
   writing = true;
   updateToolbar();
@@ -899,7 +919,46 @@ async function edit(op, confirmed = false, fromChat = false) {
     });
     let i = doc.pages.findIndex((r) => r.id === old);
     page = i < 0 ? Math.min(page, doc.pages.length) : i + 1;
-    paint(position);
+    if (
+      textSheet?.isConnected &&
+      textSheet.querySelector("svg") &&
+      mode === textMode
+    ) {
+      const lines = await api(
+        base + "/pages/" + op.page + "/lines?rev=" + doc.rev,
+      );
+      if (
+        textSheet.isConnected &&
+        textSheet.querySelector("svg") &&
+        mode === textMode
+      ) {
+        // The background in Overlay excludes app-authored text. Only the text layer changes.
+        textSheet.querySelector("svg").outerHTML = textSVG(
+          lines,
+          ...doc.pages[op.page - 1].size,
+        );
+        if (op.quad) {
+          const editable = lines.filter((line) => line.origin !== "native");
+          const requested = op.quad[0];
+          const nearest = editable.reduce((best, line, index) => {
+            if (line.text !== op.text) return best;
+            const distance = Math.hypot(
+              line.quad[0][0] - requested[0],
+              line.quad[0][1] - requested[1],
+            );
+            return !best || distance < best.distance
+              ? { index, distance }
+              : best;
+          }, null);
+          const selected =
+            nearest &&
+            textSheet.querySelector('[data-line="' + nearest.index + '"]');
+          if (selected) selectOCRLine(selected);
+        }
+      }
+    } else {
+      paint(position);
+    }
     renderSide();
     toast(
       op.action === "publish"

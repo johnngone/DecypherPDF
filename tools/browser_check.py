@@ -183,8 +183,12 @@ def main():
                         ("bottom", 0, 5),
                         ("rotate", 8, 0),
                     ]:
-                        before = line.get_attribute("transform")
-                        line.click()
+                        if not page.locator(".ocr-handles").count():
+                            line.click()
+                        page.wait_for_function("!writing")
+                        backdrop = line.evaluate_handle(
+                            "(line) => line.closest('.paper').querySelector('img')"
+                        )
                         grip = page.locator(f'[data-grip="{handle}"]').bounding_box()
                         assert grip
                         initial = line.evaluate(
@@ -243,13 +247,18 @@ def main():
                                         - atan2(initial[1], initial[0])
                                     )
                                     assert abs((change + 180) % 360 - 180) < 25
+                            before_release = line.bounding_box()
                             page.mouse.up()
                         assert saved.value.ok, saved.value.text()
-                        page.wait_for_function(
-                            "(before) => { const line = outPages.querySelector('text[data-line]'); return line && line.getAttribute('transform') !== before; }",
-                            arg=before,
+                        page.wait_for_function("!writing")
+                        after_save = line.bounding_box()
+                        for metric in ("x", "y", "width", "height"):
+                            assert (
+                                abs(before_release[metric] - after_save[metric]) < 2
+                            ), (handle, metric, before_release, after_save)
+                        assert backdrop.evaluate(
+                            "(image) => image !== null && image.isConnected"
                         )
-                    line.click()
                     assert page.locator(".ocr-handles [data-grip]").count() == 6
                     box = page.locator('[data-grip="move"]').bounding_box()
                     sheet = line.locator(

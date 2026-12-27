@@ -241,6 +241,7 @@ def install(app, service, get_job, original, lock):
         rev: int | None = None,
         jpeg: bool = False,
         info: bool = False,
+        overlay: bool = False,
     ):
         with lock:
             root, job, state = opened(job_id, rev)
@@ -267,10 +268,13 @@ def install(app, service, get_job, original, lock):
                     max(36, dpi),
                     int(72 * (22e6 / max(1, p.rect.width * p.rect.height)) ** 0.5),
                 )
+                pixmap = (
+                    ed.overlay_pixmap(p, max(1, dpi))
+                    if overlay and kind == "output"
+                    else p.get_pixmap(dpi=max(1, dpi), alpha=False)
+                )
                 return Response(
-                    p.get_pixmap(dpi=max(1, dpi), alpha=False).tobytes(
-                        "jpeg" if jpeg else "png", jpg_quality=88
-                    ),
+                    pixmap.tobytes("jpeg" if jpeg else "png", jpg_quality=88),
                     media_type="image/jpeg" if jpeg else "image/png",
                     headers={"Cache-Control": "private, max-age=300"},
                 )

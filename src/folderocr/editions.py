@@ -316,6 +316,33 @@ def strip_authored_text(pdf, page, font_aliases):
     page.Contents = pdf.make_stream(pikepdf.unparse_content_stream(content))
 
 
+def authored_aliases(page):
+    return {
+        "/" + alias
+        for _, _, _, name, alias, *_ in page.get_fonts()
+        if alias in AUTHORED_FONT_NAMES
+        and alphanumeric_font(name).endswith("notosansregular")
+    }
+
+
+def overlay_pixmap(page, dpi):
+    """Render the background without the visible text drawn by the interactive layer."""
+    aliases = authored_aliases(page)
+    if not aliases or not any(
+        line["origin"] == "authored"
+        for line in native_lines(page, include_authored=True)
+    ):
+        return page.get_pixmap(dpi=dpi, alpha=False)
+    with pikepdf.open(page.parent.name) as source, pikepdf.new() as copy:
+        copy.pages.append(source.pages[page.number])
+        strip_authored_text(copy, copy.pages[0], aliases)
+        data = io.BytesIO()
+        copy.save(data)
+    with fitz.open(stream=data.getvalue(), filetype="pdf") as doc:
+        doc[0].set_rotation(page.rotation)
+        return doc[0].get_pixmap(dpi=dpi, alpha=False)
+
+
 def rotate_rect(coords, angle):
     x, y, r, b = coords
     for _ in range((angle % 360) // 90):
@@ -503,12 +530,7 @@ def transform(paths, root, state, job, row, op, other=None):
     elif action == "correct":
         with fitz.open(old) as doc:
             original_page = doc[row["index"]]
-            aliases = {
-                "/" + alias
-                for _, _, _, name, alias, *_ in original_page.get_fonts()
-                if alias in AUTHORED_FONT_NAMES
-                and alphanumeric_font(name).endswith("notosansregular")
-            }
+            aliases = authored_aliases(original_page)
             lines = [
                 line
                 for line in native_lines(original_page, True, include_authored=True)
