@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import math
 import shutil
 import tempfile
 from pathlib import Path
@@ -18,6 +19,26 @@ from .naming import safe_value
 
 PREFIX = "/api/v1"
 DOC = PREFIX + "/documents/{job_id}"
+
+
+def raster_info(page):
+    """Measure embedded pixels against their placed size in PDF points."""
+    densities = set()
+    modes = set()
+    for image in page.get_image_info():
+        a, b, c, d, _, _ = image["transform"]
+        width, height = math.hypot(a, b), math.hypot(c, d)
+        if not width or not height:
+            continue
+        densities.add(
+            (round(72 * image["width"] / width), round(72 * image["height"] / height))
+        )
+        name = image.get("cs-name") or ""
+        if image["colorspace"] == 1 and "indexed" not in name.lower():
+            modes.add("B&W" if image["bpc"] == 1 else "Grayscale")
+        elif image["colorspace"]:
+            modes.add("Color")
+    return {"dpi": sorted(densities), "modes": sorted(modes)}
 
 
 def store(upload, root, limit):
@@ -219,6 +240,7 @@ def install(app, service, get_job, original, lock):
         dpi: int = 125,
         rev: int | None = None,
         jpeg: bool = False,
+        info: bool = False,
     ):
         with lock:
             root, job, state = opened(job_id, rev)
@@ -238,6 +260,8 @@ def install(app, service, get_job, original, lock):
                     return ed.lines_for(p)
                 if kind not in ("source", "output", "raw", "right"):
                     raise ValueError("Invalid view")
+                if info:
+                    return raster_info(p)
                 dpi = min(
                     400,
                     max(36, dpi),

@@ -1,5 +1,5 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DecypherPDF</title>
-{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css?v=ocr-grips-1"><script defer src="/static/app.js"></script><script defer src="/static/review.js?v=ocr-grips-1"></script></head>
+{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css?v=page-info-1"><script defer src="/static/app.js"></script><script defer src="/static/review.js?v=page-info-1"></script></head>
 <body data-job="{{ job.id }}">
 {% include 'header.html' %}
 <main class="review">
@@ -21,13 +21,13 @@
 <button class="desktop" onclick="edit({action:'rotate',page,angle:90})">↻ Rotate</button>
 <button id="region" onclick="selectArea()">Select area</button>
 <button onclick="note()">+ Note</button>
-<button onclick="toolsMenu()">Tools ▾</button>
+<button onclick="toolsMenu()">Tools ▾</button><small id="detail"></small>
 </div>
 <div class="pair">
-<div class="pane original"><div class="label row"><b>Original</b><small class="clip flex" id="sourceName"></small><button id="raw" class="quiet" onclick="toggleRaw()">Full scan</button></div><div class="pages" id="srcPages"></div></div>
-<div class="pane processed"><div class="label row"><b class="flex">Output</b><div class="segment" id="mode"></div></div><div class="pages" id="outPages"></div></div>
+<div class="pane original"><div class="label row"><b>Original</b><small class="clip flex" id="sourceName"></small><small class="scan-format" id="sourceFormat"></small><button id="raw" class="quiet" onclick="toggleRaw()">Full scan</button></div><div class="pages" id="srcPages"></div></div>
+<div class="pane processed"><div class="label row"><b>Output</b><small class="scan-format flex" id="outputFormat"></small><div class="segment" id="mode"></div></div><div class="pages" id="outPages"></div></div>
 </div>
-<footer id="detail"></footer>
+
 </section>
 <div id="grip" role="separator" aria-label="Sidebar width" aria-orientation="vertical" tabindex="0"></div>
 <aside class="side"><nav id="tabs"></nav><div id="feed"></div><div id="compose"></div></aside>

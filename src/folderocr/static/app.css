@@ -917,3 +917,9 @@ dialog #toast {
 .ocr-handles [data-grip] { fill: white; cursor: grab; pointer-events: all; touch-action: none; }
 .ocr-handles [data-grip="move"] { cursor: move; }
 .ocr-handles [data-grip="resize"] { cursor: nwse-resize; }
+
+.tools #detail { margin-inline-start: auto; white-space: nowrap; color: var(--ink); }
+.label .scan-format { white-space: nowrap; }
+@media (max-width: 1050px) {
+  .label { overflow-x: auto; }
+}

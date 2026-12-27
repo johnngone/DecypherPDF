@@ -54,7 +54,58 @@ $("grip").onkeydown = (e) => {
         (e.key === "ArrowLeft" ? 20 : -20),
     );
 };
+const formatCache = new Map();
+let formatRevision, lastFormatKey;
+function updateScanFormats() {
+  if (formatRevision !== doc.rev) {
+    formatCache.clear();
+    formatRevision = doc.rev;
+  }
+  const sourceKind = rawMode === "right" && !row().right ? "raw" : rawMode;
+  const requestKey = [doc.rev, page, sourceKind].join("/");
+  if (requestKey === lastFormatKey) return;
+  lastFormatKey = requestKey;
+  for (const [id, kind] of [
+    ["sourceFormat", sourceKind],
+    ["outputFormat", "output"],
+  ]) {
+    const url =
+      base + "/pages/" + page + "/" + kind + "?rev=" + doc.rev + "&info=true";
+    const label = $(id);
+    label.textContent = "Loading…";
+    if (!formatCache.has(url)) {
+      formatCache.set(
+        url,
+        api(url).catch(() => {
+          formatCache.delete(url);
+          return null;
+        }),
+      );
+    }
+    formatCache.get(url).then((info) => {
+      if (requestKey !== lastFormatKey) return;
+      if (!info) {
+        label.textContent = "Scan format unavailable";
+        return;
+      }
+      if (!info.dpi.length) {
+        label.textContent = "No raster DPI";
+        label.title = "This page has no embedded raster images";
+        return;
+      }
+      const dpi = info.dpi.map(([x, y]) =>
+        x === y ? String(x) : x + " × " + y,
+      );
+      const modes = info.modes.join(" / ") || "Unknown color mode";
+      label.title = dpi.join(", ") + " dpi · " + modes;
+      label.textContent =
+        (dpi.length === 1 ? dpi[0] + " dpi" : "Mixed DPI") + " · " + modes;
+    });
+  }
+}
+
 function updateToolbar() {
+  updateScanFormats();
   $("number").value = page;
   $("total").textContent = "/ " + doc.pages.length;
   $("zoom").textContent =

@@ -109,6 +109,11 @@ def main():
                 if mode == "mobile":
                     page.get_by_text("Close", exact=True).click()
                 page.locator(".job strong").first.click()
+                page.wait_for_selector(
+                    "#sourceFormat:text('No raster DPI')", state="attached"
+                )
+                page.wait_for_selector("#outputFormat:text('No raster DPI')")
+                assert page.locator(".tools #detail").count() == 1
                 page.wait_for_selector("#outPages img")
                 page.wait_for_function("outPages.querySelector('img')?.naturalWidth>0")
                 page.wait_for_timeout(380)
