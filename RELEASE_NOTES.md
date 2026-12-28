@@ -1,3 +1,10 @@
+# DecypherPDF 0.2.0
+
+- Improve OCR on rotated scans and flag incomplete or reversed lines in the exported PDF.
+- Generate bookmarks from verified printed contents and indexes. Use configured DeepSeek assistance to resolve ambiguous navigation.
+- Match rescans to existing pages and review replacements in reversible drafts.
+- Preserve existing text when correcting OCR in PDFs with subset fonts.
+
 # DecypherPDF 0.1.0
 
 Initial development version for testing with copies of scans.

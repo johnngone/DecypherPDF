@@ -357,9 +357,9 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
         os.environ[name] = str(resources.cpu_threads)
     import pymupdf as fitz
 
-    from .pages import PageProcessor, initialize, process
+    from .pages import PageProcessor, initialize, needs_rotated_ocr, process
     from .parallel import bounded_map
-    from .pdf import add_text, image_hashes, prepare_pdf, save_searchable_pdf
+    from .pdf import add_text, image_hashes, native_lines, prepare_pdf, save_searchable_pdf
 
     work = paths.work / job_id
     work.mkdir(parents=True, exist_ok=True)
@@ -604,13 +604,53 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
         )
         analysis = None
         if profile.smart:
-            from .smart import process
+            from .smart import process as adaptive_output
 
-            if processor:
-                processor.close()
-                processor = None
+            def retry_rotated(features):
+                nonlocal processor
+                pending = [
+                    (number, prepared_output["angles"][number - 1], feature["rotation"])
+                    for number, feature in enumerate(features, 1)
+                    if needs_rotated_ocr(records[number], feature["rotation"])
+                ]
+                if not pending:
+                    return
+                args = (
+                    cleaned, profile.model_dump(), resources.model_dump(),
+                    paths, device, engine_factory, job_id,
+                )
+                if resources.ocr_workers == 1 or len(pending) == 1:
+                    if processor is None:
+                        processor = PageProcessor(*args)
+                    results = bounded_map(processor.process, pending, check=check_work)
+                else:
+                    results = bounded_map(
+                        process, pending, min(resources.ocr_workers, len(pending)),
+                        initializer=initialize, initargs=args, check=check_work,
+                    )
+                with closing(results):
+                    for count, candidate in enumerate(results, 1):
+                        old = records[candidate["page"]]
+                        seconds = old["ocr_seconds"] + candidate["ocr_seconds"]
+                        initializations = (
+                            old["model_initialization_seconds"] + candidate["model_initialization_seconds"]
+                        )
+                        if len(candidate["added_lines"]) >= max(1, 0.8 * len(old["added_lines"])):
+                            candidate["ocr_reading_rotation"] = features[old["page"] - 1]["rotation"]
+                            old.clear()
+                            old.update(candidate)
+                        old["ocr_seconds"] = seconds
+                        old["model_initialization_seconds"] = initializations
+                        update(stage=f"Checking OCR in reading orientation: {count}/{len(pending)}")
+                update(
+                    ocr_seconds=sum(r["ocr_seconds"] for r in records.values()),
+                    model_initialization_seconds=sum(r["model_initialization_seconds"] for r in records.values()),
+                    ocr_wall_seconds=time.perf_counter() - ocr_started,
+                    ocr_finished_at=time.time(),
+                )
+
             converted = work / "adaptive.pdf"
-            analysis = process(
+            analysis = adaptive_output(
                 work / "preflight-draft.pdf",
                 converted,
                 [records[n] for n in range(1, total + 1)],
@@ -619,7 +659,11 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 check_work,
                 work,
                 resources,
+                retry_rotated,
             )
+            if processor:
+                processor.close()
+                processor = None
         else:
             if not compression.done():
                 update(stage="Waiting for output compression")
@@ -640,8 +684,6 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 doc[index].set_rotation(rotation)
         source_total = total
         doc.subset_fonts()
-        inherited_outline = False
-        verify_titles = set()
         with fitz.open(work / "normalized.pdf") as original:
             metadata = original.metadata
             notes = prepared_output.get("warnings", [])
@@ -654,17 +696,39 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
             doc.set_metadata(metadata)
             try:
                 source_outline = original.get_toc(simple=False)
-                outline = source_outline or (analysis["toc"] if analysis else [])
-                if analysis and source_outline and job.get("bundle"):
-                    from .smart import bundle_navigation
+            except Exception:
+                source_outline = []
+                warnings.append("Original table of contents could not be read")
+            outline = source_outline
+            if analysis:
+                from .navigation import assist
+                from .smart import bundle_navigation, reading_records
 
-                    outline, verify_titles = bundle_navigation(
-                        source_outline, analysis["toc"], job["bundle"], records, analysis["features"]
+                features = analysis["features"]
+                authored = source_outline
+                if source_outline and job.get("bundle"):
+                    authored, _ = bundle_navigation(source_outline, [], job["bundle"], records, features)
+                local = analysis["toc"]
+                if not authored:
+                    update(stage="Checking bookmark destinations")
+                    suggestions = assist(
+                        paths, db, job, list(reading_records(records, features)),
+                        features, local, check_work,
                     )
+                    if suggestions:
+                        analysis["bookmark_review"] = suggestions
+                        if suggestions["status"] == "applied":
+                            local = suggestions["outline"]
+                if source_outline and job.get("bundle"):
+                    outline, _ = bundle_navigation(source_outline, local, job["bundle"], records, features)
+                else:
+                    outline = authored or local
+            try:
                 doc.set_toc(outline)
-                inherited_outline = bool(source_outline)
             except Exception:
                 warnings.append("Original table of contents could not be transferred")
+            if analysis:
+                analysis["toc"] = doc.get_toc()
         if analysis and profile.auto_layout and profile.image_mode == "custom":
             from .assembly import assemble_verified
 
@@ -679,22 +743,22 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
         update(stage="Verifying PDF integrity and text layer")
         with fitz.open(ready) as final:
             if analysis:
-                from .smart import heading_key
+                from .smart import prose_ocr_finding
 
+                for n, page in enumerate(final, 1):
+                    if n % 16 == 0:
+                        _cancel(db, job_id)
+                    finding = prose_ocr_finding(
+                        n, native_lines(page, include_hidden=True), page.rotation
+                    )
+                    if finding and finding not in analysis["findings"]:
+                        analysis["findings"].append(finding)
                 for _, title, num, destination in final.get_toc(simple=False):
                     if destination.get("kind") in (
                         fitz.LINK_URI, fitz.LINK_LAUNCH, fitz.LINK_GOTOR
                     ):
                         continue
-                    invalid_target = not 1 <= num <= len(final)
-                    absent_heading = (
-                        (not inherited_outline or title in verify_titles)
-                        and not invalid_target
-                        and title != f"Sheet {analysis['features'][num - 1].get('sheet')}"
-                        and f" {heading_key(title)} "
-                        not in f" {heading_key(final[num - 1].get_text())} "
-                    )
-                    if invalid_target or absent_heading:
+                    if not 1 <= num <= len(final):
                         analysis["findings"].append(
                             dict(
                                 page=max(1, min(num, len(final))),

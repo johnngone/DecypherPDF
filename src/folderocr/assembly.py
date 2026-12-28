@@ -363,6 +363,13 @@ def assemble_verified(doc, scans, records, analysis, update, check):
     )
     doc.subset_fonts()
     analysis["toc"] = doc.get_toc()
+    if navigation := analysis.get("bookmark_review"):
+        for key in ("outline", "verified", "needs_review"):
+            navigation[key] = [
+                [depth, title, mapped[page]]
+                for depth, title, page in navigation.get(key, ())
+                if page in mapped
+            ]
     adjusted = []
     oriented = {
         mapped[groups[n][0] + 1]

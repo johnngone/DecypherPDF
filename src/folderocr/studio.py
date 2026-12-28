@@ -51,11 +51,15 @@ def store(upload, root, limit):
     ):
         raise ValueError("Choose a PDF or supported image with a plain filename")
     file = root / (ed.uid() + Path(name).suffix.lower())
-    with file.open("xb") as out:
-        for chunk in iter(lambda: upload.file.read(1024 * 1024), b""):
-            if out.tell() + len(chunk) > limit * 1048576:
-                raise ValueError("Upload exceeds configured limit")
-            out.write(chunk)
+    try:
+        with file.open("xb") as out:
+            for chunk in iter(lambda: upload.file.read(1024 * 1024), b""):
+                if out.tell() + len(chunk) > limit * 1048576:
+                    raise ValueError("Upload exceeds configured limit")
+                out.write(chunk)
+    except BaseException:
+        file.unlink(missing_ok=True)
+        raise
     return dict(name=name, path=str(file), sha256=sha256(file))
 
 
@@ -310,6 +314,68 @@ def install(app, service, get_job, original, lock):
             member = store(file, root, db.settings().max_upload_mb)
             ed.attach(paths, root, state, job, member, at, replace)
             ed.save(root, state, db)
+            return ed.describe(state)
+
+    def pending_rescan(root, token, rev):
+        pending = ed.read(root / "pending-rescan.json")
+        if not pending or pending["token"] != token or pending["rev"] != rev:
+            raise HTTPException(409, "Rescan preview expired. Reopen it for this revision.")
+        return pending
+
+    def delete_pending(root, pending, state):
+        if pending:
+            path = Path(pending["member"]["path"])
+            if path.parent == root and not any(m["path"] == str(path) for m in state["members"]):
+                path.unlink(missing_ok=True)
+                if path.suffix != ".pdf":
+                    path.with_suffix(".normalized.pdf").unlink(missing_ok=True)
+        (root / "pending-rescan.json").unlink(missing_ok=True)
+
+    @app.post(DOC + "/rescan")
+    def match_rescan(job_id: str, file: UploadFile, rev: int = Form(...)):
+        from .rescans import suggest
+
+        with lock:
+            root, job, state = opened(job_id, rev)
+            receipt = root / "pending-rescan.json"
+            delete_pending(root, ed.read(receipt), state)
+            member = store(file, root, db.settings().max_upload_mb)
+            pending = dict(token=ed.uid(), rev=rev, member=member)
+            try:
+                matches = suggest(root, state, job, ed.normalize(member["path"]))
+                ed.atomic_json(receipt, pending)
+            except BaseException:
+                delete_pending(root, pending, state)
+                raise
+            return dict(token=pending["token"], rev=rev, matches=matches)
+
+    @app.get(DOC + "/rescan/{token}/{scan_page}")
+    def preview_rescan(job_id: str, token: str, scan_page: int, rev: int, turn: int = 0):
+        with lock:
+            root, _, _ = opened(job_id, rev)
+            member = pending_rescan(root, token, rev)["member"]
+            with ed.fitz.open(ed.normalize(member["path"])) as scan:
+                if not 1 <= scan_page <= len(scan) or turn not in (0, 90, 180, 270):
+                    raise ValueError("Invalid rescan preview")
+                page = scan[scan_page - 1]
+                page.set_rotation((page.rotation + turn) % 360)
+                zoom = min(2, 1500 / max(page.rect.width, page.rect.height))
+                image = page.get_pixmap(matrix=ed.fitz.Matrix(zoom, zoom), alpha=False)
+                return Response(image.tobytes("png"), media_type="image/png")
+
+    @app.post(DOC + "/rescan/{token}/apply")
+    def apply_rescan(
+        job_id: str, token: str, rev: int = Form(...), at: int = Form(...),
+        scan_page: int = Form(...), turn: int = Form(0),
+    ):
+        with lock:
+            root, job, state = opened(job_id, rev)
+            member = pending_rescan(root, token, rev)["member"]
+            if turn not in (0, 90, 180, 270) or sha256(Path(member["path"])) != member["sha256"]:
+                raise ValueError("Rescan has changed or the selected rotation is invalid.")
+            ed.attach(paths, root, state, job, member, at, True, scan_page, turn)
+            ed.save(root, state, db)
+            (root / "pending-rescan.json").unlink(missing_ok=True)
             return ed.describe(state)
 
     @app.post(DOC + "/edit")

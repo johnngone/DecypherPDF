@@ -957,3 +957,20 @@ dialog #toast {
 }
 
 .contact-sheet { width: 100%; height: auto; margin-top: 12px; cursor: pointer; }
+.rescan-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+dialog:has(.rescan-pair) {
+  width: min(94vw, 1000px);
+  max-width: none;
+}
+.rescan-pair img {
+  display: block;
+  width: 100%;
+  height: min(47vh, 400px);
+  object-fit: contain;
+  background: #f3f1f6;
+}

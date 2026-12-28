@@ -285,6 +285,7 @@ def complete(
     allowed=None,
     continuation=(),
     review=False,
+    navigation=False,
 ):
     a = load(paths)
     config = Assistant.model_validate(a["config"])
@@ -314,7 +315,7 @@ def complete(
         ]
     messages.extend(continuation)
     deepseek = urlsplit(config.url).hostname == "api.deepseek.com"
-    limit = 1800 if deepseek and review else 900
+    limit = 3200 if navigation else 1800 if deepseek and review else 900
     approx = (
         len(json.dumps(messages, ensure_ascii=False).encode()) // 3
         if not image
@@ -331,11 +332,13 @@ def complete(
         payload.update(tools=[tool_spec(allowed)], tool_choice="auto")
         approx += len(json.dumps(payload["tools"]).encode()) // 3
     if deepseek:
-        payload["thinking"] = {"type": "enabled" if review else "disabled"}
-        if review:
+        payload["thinking"] = {"type": "enabled" if review and not navigation else "disabled"}
+        if review and not navigation:
             payload["reasoning_effort"] = "low"
         else:
             payload["temperature"] = 0.15
+        if navigation:
+            payload["response_format"] = {"type": "json_object"}
     estimate = (
         (approx * config.input_rate + limit * config.output_rate) / 1e6
         if config.mode == "cloud"
@@ -412,8 +415,29 @@ def investigate(paths, db, job, records, analysis):
     a = load(paths)["config"]
     if not a["automatic"] or a["mode"] == "offline":
         return
-    uncertain = [f for f in analysis["findings"] if f["level"] == "warning"][:12]
-    if not uncertain and analysis["toc"]:
+    navigation = analysis.get("bookmark_review")
+    parts = []
+    if navigation and navigation["status"] != "unavailable":
+        proposed = navigation["verified"] if navigation["status"] == "review" else []
+        if proposed:
+            parts.append("Suggested bookmarks for review\n" + "\n".join(
+                f"{'  ' * (depth - 1)}• PDF page {page} · {title}"
+                for depth, title, page in proposed
+            ))
+        if uncertain := navigation["needs_review"]:
+            parts.append("Bookmark destinations that need checking\n" + "\n".join(
+                f"• PDF page {page} · {title}" for _, title, page in uncertain
+            ))
+    investigated = navigation and navigation["status"] != "unavailable"
+    uncertain = [
+        f for f in analysis["findings"]
+        if f["level"] == "warning" and not (investigated and f["code"] in {"toc", "bookmark"})
+    ][:12]
+    if not uncertain:
+        if parts:
+            atomic_json(paths.work / job["id"] / "investigation.json", {
+                "role": "assistant", "content": "\n\n".join(parts),
+            })
         return
     pages = sorted({1, *[item["page"] for item in uncertain]})
     neighbors = {
@@ -449,4 +473,6 @@ def investigate(paths, db, job, records, analysis):
             role="assistant",
             content="Automatic investigation was unavailable. Local checks are complete.",
         )
+    if parts:
+        msg["content"] = "\n\n".join([*parts, msg["content"]])
     atomic_json(paths.work / job["id"] / "investigation.json", msg)

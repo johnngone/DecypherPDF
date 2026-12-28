@@ -1024,10 +1024,96 @@ async function attach() {
   renderSide();
   toast("Attachment saved to draft");
 }
-function rescan() {
+let rescanMatch;
+async function matchRescan(file) {
+  if (!file || writing) return;
+  const data = new FormData();
+  data.append("file", file);
+  data.append("rev", doc.rev);
+  writing = true;
+  updateToolbar();
+  toast("Looking for the matching page…", 0);
+  try {
+    rescanMatch = await api(base + "/rescan", data);
+    toast("");
+    rescanPreview(0);
+  } finally {
+    writing = false;
+    updateToolbar();
+  }
+}
+function rescanPreview(index) {
+  const scan = rescanMatch.matches[index];
+  const candidate = scan.candidates[0];
+  const preferred = scan.ambiguous ? null : candidate;
+  const opts = Object.fromEntries(scan.candidates.map(({page, evidence}) =>
+    [page, "PDF page " + page + " · " + evidence]));
+  const scans = Object.fromEntries(rescanMatch.matches.map((m, i) =>
+    [i, "Rescan page " + m.scan]));
+  show("Compare replacement scan",
+    '<div class="row">' +
+    (rescanMatch.matches.length > 1 ? select("scanChoice", "Rescan page", scans, index) : "") +
+    (candidate ? select("matches", "Suggested page",
+      scan.ambiguous ? {"":"Choose a match", ...opts} : opts,
+      preferred?.page ?? "") :
+      "<p>No confident match. Enter the PDF page you want to replace.</p>") +
+    field("targetPage", "PDF page to replace", scan.ambiguous ? "" : preferred?.page ?? page, "number") +
+    select("rescanTurn", "Rescan rotation", {0:"As scanned", 90:"90°", 180:"180°", 270:"270°"}, preferred?.turn ?? 0) +
+    '</div><div class="rescan-pair"><div><b>Current PDF</b><a id="rescanOldLink" target="_blank" rel="noopener"><img id="rescanOld" alt="Open current page at full preview size"></a></div>' +
+    '<div><b>Replacement scan</b><a id="rescanNewLink" target="_blank" rel="noopener"><img id="rescanNew" alt="Open replacement at full preview size"></a></div></div>' +
+    '<div class="row">' + btn("Replace in draft", "applyRescan(" + index + ")", "primary") +
+    btn("Cancel", "modal.close()") + "</div>");
+  const refresh = () => {
+    const n = Number($("targetPage").value);
+    $("rescanOld").src = n >= 1 && n <= doc.pages.length
+      ? base + "/pages/" + n + "/output?dpi=96&rev=" + rescanMatch.rev : "";
+    $("rescanNew").src = base + "/rescan/" + rescanMatch.token + "/" + scan.scan +
+      "?rev=" + rescanMatch.rev + "&turn=" + $("rescanTurn").value;
+    $("rescanNewLink").href = $("rescanNew").src;
+    if (n >= 1 && n <= doc.pages.length) $("rescanOldLink").href = $("rescanOld").src;
+    else $("rescanOldLink").removeAttribute("href");
+  };
+  if ($("scanChoice")) $("scanChoice").onchange = e => rescanPreview(Number(e.target.value));
+  if ($("matches")) $("matches").onchange = e => {
+    $("targetPage").value = e.target.value;
+    $("rescanTurn").value = scan.candidates.find(c => c.page === Number(e.target.value))?.turn ?? 0;
+    refresh();
+  };
+  $("rescanTurn").onchange = $("targetPage").oninput = refresh;
+  refresh();
+}
+async function applyRescan(index) {
+  if (writing) return;
+  const at = Number($("targetPage").value);
+  if (!Number.isInteger(at) || at < 1 || at > doc.pages.length) {
+    toast("Choose a PDF page within this document.");
+    return;
+  }
+  const data = new FormData();
+  data.append("at", at);
+  data.append("scan_page", rescanMatch.matches[index].scan);
+  data.append("turn", $("rescanTurn").value);
+  data.append("rev", rescanMatch.rev);
+  writing = true;
+  updateToolbar();
+  modal.close();
+  toast("Running OCR on the replacement page…", 0);
+  try {
+    doc = await api(base + "/rescan/" + rescanMatch.token + "/apply", data);
+    page = at;
+    paint();
+    renderSide();
+    toast("Replaced in the draft. Publish when ready.");
+  } finally {
+    writing = false;
+    updateToolbar();
+  }
+}
+function rescan(at = page) {
   show(
     "Attach a rescan",
     '<label>Scan<input type="file" id="attachment" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff"></label>' +
+      btn("Find matching page", "matchRescan($('attachment').files[0])", "primary") +
       select(
         "method",
         "Operation",
@@ -1037,10 +1123,10 @@ function rescan() {
       field(
         "at",
         "Page number · " + (doc.pages.length + 1) + " appends",
-        page,
+        at,
         "number",
       ) +
-      btn("Apply to draft", "attach()", "primary"),
+      btn("Apply at this page", "attach()"),
   );
 }
 function overview(first = 24 * Math.floor((page - 1) / 24) + 1) {
@@ -1281,8 +1367,25 @@ function focusPage(n) {
   jump(n);
   if (mobile()) document.body.classList.add("closed");
 }
+function checklistAction(f) {
+  if (f.status || f.level === "info") return "";
+  if (f.code === "orientation_review") {
+    const turn = f.suggested_rotation || Number(f.message.match(/(90|180|270)°/)?.[1]) || 90;
+    return btn("Rotate " + turn + "°", "edit({action:'rotate',page:" + f.page + ",angle:" + turn + "})");
+  }
+  if (f.code === "plate_pair") return btn("Review pair", "overview(" + f.page + ")");
+  if (f.code === "bookmark" || f.code === "toc") return btn("Bookmarks", "bookmarks()");
+  if (["source_placeholder", "edge", "gap"].includes(f.code)) {
+    return btn("Attach scan", "rescan(" + f.page + ")");
+  }
+  if (["ocr", "recognition"].includes(f.code)) {
+    return btn("Rerun OCR", "edit({action:'ocr',page:" + f.page + "})");
+  }
+  if (["repeat", "order"].includes(f.code)) return btn("Check order", "overview(" + f.page + ")");
+  return "";
+}
 function renderSide() {
-  const findings = doc.findings.filter((f) => !f.status),
+  const findings = doc.findings.filter((f) => !f.status && f.level === "warning"),
     notes = doc.notes.filter((n) => !n.resolved);
   $("tabs").innerHTML = ["Chat", "Checklist", "Notes"]
     .map((t) =>
@@ -1325,19 +1428,19 @@ function renderSide() {
                 '</p><div class="row">' +
                 btn(
                   "Inspect",
-                  "focusPage(" + f.page + ');setMode("OCR only")',
+                  "focusPage(" + f.page + ");setMode(" +
+                  JSON.stringify(["ocr", "recognition"].includes(f.code) ? "Overlay" : "PDF") + ")",
                 ) +
-                (f.code === "plate_pair"
-                  ? btn("Review pair", "overview(" + f.page + ")")
-                  : btn("Fix", "focusPage(" + f.page + ");toolsMenu()")) +
+                checklistAction(f) +
                 (f.suggested_swap
                   ? btn("Swap in draft", "swapReviewPair(" + i + ")")
                   : "") +
                 btn("Ask", "investigate(" + i + ")") +
                 (f.status
                   ? btn("Reopen", "decision(" + i + ',"")')
-                  : btn("Intentional", "decision(" + i + ',"intentional")') +
-                    btn("Dismiss", "decision(" + i + ',"dismissed")')) +
+                  : f.level === "warning"
+                    ? btn("Confirm expected", "decision(" + i + ',"intentional")')
+                    : "") +
                 "</div></div>",
             )
             .join("")
@@ -1574,6 +1677,22 @@ async function bootReview() {
       : "Chat";
   paint();
   renderSide();
+  const viewer = document.querySelector(".viewer");
+  viewer.addEventListener("dragover", event => {
+    if (event.dataTransfer.types.includes("Files")) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    }
+  });
+  viewer.addEventListener("drop", event => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    if (event.dataTransfer.files.length !== 1) {
+      toast("Drop one replacement scan file at a time.");
+      return;
+    }
+    matchRescan(event.dataTransfer.files[0]);
+  });
   let delay;
   new ResizeObserver(() => {
     clearTimeout(delay);

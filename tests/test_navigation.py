@@ -1,0 +1,150 @@
+import pymupdf as fitz
+import pytest
+
+from folderocr import navigation
+from folderocr.config import Paths, Profile, Resources
+from folderocr.pages import PageProcessor, needs_rotated_ocr
+
+
+def line(text, x=90, y=80, end=230):
+    return {"text": text, "quad": [[x, y], [end, y], [end, y + 9], [x, y + 9]]}
+
+
+def record(*lines):
+    return {"size_pt": [612, 792], "lines": list(lines)}
+
+
+def test_contents_requires_destination_evidence_and_ignores_diagram_mentions():
+    contents = record(
+        line("CONTENTS", y=40),
+        line("Preface", y=70),
+        line("3", x=510, y=70, end=517),
+        line("Brake valve", y=90),
+        line("4", x=503, y=90, end=517),
+        line("Air compressor", y=110),
+        line("5", x=503, y=110, end=517),
+    )
+    records = [
+        contents,
+        record(line("Preface")),
+        record(line("Equipment")),
+        record(line("Air compressor")),
+        record(line("BRAKE VALVE")),
+    ]
+    features = [{"folio": n} for n in (None, 3, 4, 5, None)]
+    _, outline = navigation.resolve(records, features)
+    assert outline == [[1, "Contents", 1], [1, "Preface", 2], [1, "Air compressor", 4]]
+    evidence = navigation.scan(records, features)
+    checked, queued = navigation.validate(
+        [{"level": 1, "title": "Brake Valve", "page": 5}], evidence, records
+    )
+    assert not checked
+    assert queued == [[1, "Brake Valve", 5]]
+
+
+def test_no_outline_from_unlisted_headings():
+    records = [record(line("DESCRIPTION OF THE EQUIPMENT")), record(line("COMPRESSOR"))]
+    assert navigation.resolve(records, [{}, {}]) == ([], [])
+
+
+def test_merge_preserves_existing_verified_links():
+    local = [[1, "Contents", 2], [1, "Valve Inspection", 9]]
+    assisted = [[1, "Contents", 2], [1, "Maintenance", 5], [2, "Reassembly", 12]]
+    assert navigation.merge_outline(local, assisted) == [
+        [1, "Contents", 2],
+        [1, "Maintenance", 5],
+        [2, "Valve Inspection", 9],
+        [2, "Reassembly", 12],
+    ]
+
+
+def test_missing_parent_does_not_attach_child_to_previous_section():
+    records = [record(line("Preface")), record(line("Valve inspection"))]
+    evidence = navigation.scan(records, [{}, {}])
+    outline, rejected = navigation.validate(
+        [
+            {"level": 1, "title": "Preface", "page": 1},
+            {"level": 1, "title": "Maintenance", "page": 2},
+            {"level": 2, "title": "Valve inspection", "page": 2},
+        ],
+        evidence,
+        records,
+    )
+    assert outline == [[1, "Preface", 1], [1, "Valve inspection", 2]]
+    assert rejected == [[1, "Maintenance", 2]]
+
+
+def test_procedure_index_pairs_roman_numerals_by_row_within_procedure():
+    index = record(
+        line("SUB PROCEDURE INDEX"),
+        line("II.", x=90, y=160, end=104),
+        line("Cleaning", x=135, y=130),
+        line("I.", x=90, y=130, end=102),
+        line("Inspection", x=135, y=160),
+    )
+    pages = [
+        record(line("Release notice")),
+        index,
+        record(line("SECTION: I"), line("Cleaning")),
+        record(line("SECTION: II"), line("Inspection")),
+        record(line("Release notice")),
+        index,
+        record(line("SECTION: I"), line("Cleaning")),
+        record(line("SECTION: II"), line("Inspection")),
+    ]
+    entries = list(
+        navigation.procedure_sections(pages, [[1, "First", 1], [1, "Second", 5]])
+    )
+    assert [entry for entry in entries if entry[1] == "I. Cleaning"] == [
+        [2, "I. Cleaning", 3],
+        [2, "I. Cleaning", 7],
+    ]
+    assert [entry for entry in entries if entry[1] == "II. Inspection"] == [
+        [2, "II. Inspection", 4],
+        [2, "II. Inspection", 8],
+    ]
+
+
+@pytest.mark.parametrize("turn", [90, 180, 270])
+def test_rotated_ocr_coordinates_remain_in_source_space(tmp_path, monkeypatch, turn):
+    import numpy as np
+
+    class Engine:
+        metadata = {"device": "test"}
+
+        def recognize(self, _image):
+            return [dict(line("Visible heading", x=10, y=20, end=110), origin="ocr")]
+
+    def raster(page, *_args):
+        assert page.rotation == turn
+        return None, np.eye(3), 0
+
+    source = tmp_path / "input.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page(width=260, height=400)
+        pdf.save(source)
+    monkeypatch.setattr("folderocr.pdf.raster_for_ocr", raster)
+    processor = PageProcessor(
+        source,
+        Profile(name="rotated-ocr-test").model_dump(),
+        Resources().model_dump(),
+        Paths(tmp_path),
+        "cpu",
+        lambda *_: Engine(),
+    )
+    try:
+        original = processor.process((1, 0, turn))
+        page = processor.doc[0]
+        assert page.rotation == 0
+        page.set_rotation(turn)
+        restored = [
+            list(fitz.Point(p) * page.rotation_matrix)
+            for p in original["added_lines"][0]["quad"]
+        ]
+        assert restored == line("", x=10, y=20, end=110)["quad"]
+        assert not needs_rotated_ocr(original, turn)
+        reversed_line = original["added_lines"][0]
+        reversed_line["quad"] = reversed_line["quad"][2:] + reversed_line["quad"][:2]
+        assert needs_rotated_ocr(original, turn)
+    finally:
+        processor.close()

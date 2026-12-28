@@ -13,6 +13,7 @@ import pikepdf
 import pymupdf as fitz
 from PIL import Image
 
+from .ocr_quality import suspect_prose_lines
 from .pdf import _image_scales, _replace_image, image_processing_plan
 
 
@@ -77,6 +78,7 @@ def classify(page, record, cover):
     publications = set()
     edge_text = 0
     margin_directions = {"folio": set(), "publication": set()}
+    captions = set()
     headings = []
     title_regions = []
     upright_section = set()
@@ -101,6 +103,10 @@ def classify(page, record, cover):
         direction = q[1] - q[0]
         angle = math.degrees(math.atan2(direction[1], direction[0]))
         turn = (-round(angle / 90) * 90) % 360
+        if conf >= 0.86 and re.match(r"(?i)^f[il1]g(?:ure)?[. :]+\d", text):
+            bottom = {0: y/h, 90: x/w, 180: 1-y/h, 270: 1-x/w}[turn]
+            if bottom >= 0.66:
+                captions.add(turn)
         if turn == 0 and conf >= 0.92 and y < h * 0.23:
             key = heading_key(text)
             if y < h * 0.13 and re.fullmatch(r"section [ivxlcdm\d]+(?: page \d+)?", key):
@@ -208,6 +214,14 @@ def classify(page, record, cover):
         direction, n = Counter(diagram_votes).most_common(1)[0]
         if n >= 8 and n >= len(diagram_votes) * 0.85:
             rotation = direction
+    if not rotation and long_lines and diagram_votes:
+        direction, n = Counter(diagram_votes).most_common(1)[0]
+        upright_labels = diagram_votes.count(0)
+        if not upright_labels and direction and (
+            direction in captions and len(captions) == 1 and n >= 5 and n >= 0.78 * len(diagram_votes)
+            or direction == 180 and n >= 12 and n >= 0.87 * len(diagram_votes)
+        ):
+            rotation, possible_rotation = direction, 0
     margin_turns = margin_directions["folio"] & margin_directions["publication"]
     folio = margins[0] if len(set(margins)) == 1 else None
     if long_lines and folio not in peripheral_folios:
@@ -282,6 +296,14 @@ def classify(page, record, cover):
 
 def problem(p, code, message, level="warning"):
     return dict(page=p, code=code, message=message, level=level)
+
+
+def prose_ocr_finding(page, lines, rotation=0):
+    if suspect_prose_lines(lines, include_reversed=True, rotation=rotation):
+        return problem(
+            page, "recognition",
+            "At least one OCR line looks incomplete or runs backwards compared with nearby prose. Review in Overlay or rerun OCR.",
+        )
 
 
 def orient_sequence(features):
@@ -399,59 +421,27 @@ def recognize_bleed_through(doc, records, features):
 
 
 def reading_records(records, features):
-    """Make a rotated analysis view while keeping the worker's OCR boxes intact."""
+    """Return reading geometry without changing the boxes used for embedding."""
     for record, feature in zip(records, features):
-        if feature["rotation"] != 180:
+        rotation = feature["rotation"]
+        if not rotation:
             yield record
             continue
-        width, height = feature["size"]
-        lines = []
-        regions = []
-        for line in record["lines"]:
-            quad = [[width-x, height-y] for x,y in line["quad"]]
-            lines.append(dict(line, quad=quad))
-            x,y = np.asarray(quad).mean(axis=0)
-            text = line["text"].strip()
-            if 4 <= len(text) <= 90 and text.isupper() and y < 0.42 * height and not re.search(r"\.{3}|^\d+$", text):
-                regions.append({"text": text, "x_pct": round(100*x/width), "y_pct": round(100*y/height)})
+        w, h = record.get("size_pt") or feature["size"]
+        transform = {
+            90: fitz.Matrix(0, 1, -1, 0, h, 0),
+            180: fitz.Matrix(-1, 0, 0, -1, w, h),
+            270: fitz.Matrix(0, -1, 1, 0, 0, w),
+        }[rotation]
+        lines = [
+            dict(line, quad=[list(fitz.Point(point) * transform) for point in line["quad"]])
+            for line in record["lines"]
+        ]
         lines.sort(key=lambda line: (
             round(sum(point[1] for point in line["quad"]) / 24),
             sum(point[0] for point in line["quad"]),
         ))
-        feature["title_regions"] = regions[:10]
-        feature["headings"] = [r["text"] for r in regions[:10]]
-        yield dict(record, lines=lines)
-
-
-def centered_title(regions, titles):
-    """Join a title printed on consecutive centered lines of the cover/title page."""
-    candidates = sorted(
-        (
-            region
-            for region in regions
-            if 43 <= region["x_pct"] <= 57
-            and 10 <= region["y_pct"] <= 34
-        ),
-        key=lambda region: region["y_pct"],
-    )
-
-    def fragment(region):
-        text = region["text"]
-        return re.fullmatch(r"[A-Z][A-Z &-]+", text) and titles[text] == 1
-
-    for i, first in enumerate(candidates):
-        if not fragment(first):
-            continue
-        run = [first]
-        for region in candidates[i + 1 : i + 3]:
-            if not fragment(region) or not 2 <= region["y_pct"] - run[-1]["y_pct"] <= 6:
-                break
-            run.append(region)
-        if len(run) >= 2:
-            title = " ".join(region["text"] for region in run)
-            if 12 <= len(title) <= 94:
-                return title
-    return None
+        yield dict(record, lines=lines, size_pt=[w, h] if rotation == 180 else [h, w])
 
 
 def heading_key(text):
@@ -459,7 +449,7 @@ def heading_key(text):
 
 
 def bundle_navigation(source, generated, members, records, features):
-    """Add printed navigation below the upload's scan anchors."""
+    """Keep authored branches and remove empty upload filename anchors."""
     starts = {}
     cursor = 1
     for member in members:
@@ -470,40 +460,27 @@ def bundle_navigation(source, generated, members, records, features):
         cursor += count
     if cursor != len(records) + 1 or not starts:
         return source, set()
-    by_page = {entry[2]: entry[1] for entry in generated}
-    paperback = (
-        len(starts) >= 3 and len(records) in starts and starts[1][1] == 2
-        and features[0]["size"] == features[-1]["size"]
-        and all(not features[i].get("folio") and len(records[i]["lines"]) <= 10 for i in (0, -1))
-    )
+    empty_anchors = set()
+    for i, (depth, title, page, *_) in enumerate(source):
+        member = starts.get(page)
+        if (depth == 1 and member and title == Path(member[0]["name"]).stem
+                and not (i + 1 < len(source) and source[i + 1][0] > 1)):
+            empty_anchors.add(i)
+    if len(empty_anchors) == len(source):
+        return generated, {title for _, title, _ in generated}
     output, verify = [], set()
     for i, entry in enumerate(source):
-        depth, title, page = entry[:3]
-        if depth != 1 or page not in starts:
+        if i not in empty_anchors:
             output.append(entry)
             continue
-        item, end = starts[page]
-        if title != Path(item["name"]).stem:
-            output.append(entry)
-            continue
-        authored = i+1 < len(source) and source[i+1][0] > 1
-        if authored:
-            output.append(entry)
-            continue
-        if re.fullmatch(r"(?i)document[_ -]\d{6,}[_ -]\d{6,}", title):
-            if paperback and page in (1, len(records)):
-                output.append([1, "Front cover" if page == 1 else "Back cover", page])
-            elif page in by_page:
-                output.append([1, by_page[page], page])
-                verify.add(by_page[page])
-            else:
-                output.append(entry)
-        else:
-            output.append(entry)
-        for _, heading, dest in generated:
-            if page < dest < end:
-                output.append([2, heading, dest])
-                verify.add(heading)
+        page = entry[2]
+        end = starts[page][1]
+        entries = [item for item in generated if page <= item[2] < end]
+        if entries:
+            anchored = entries[0][2] == page and all(item[0] == 1 for item in entries)
+            for index, (depth, title, dest) in enumerate(entries):
+                output.append([1 if index == 0 else (2 if anchored else depth), title, dest])
+                verify.add(title)
     return output, verify
 
 
@@ -515,12 +492,14 @@ def contents_column(record):
     bins = Counter()
     candidates = []
     for line in record["lines"]:
-        if not re.fullmatch(r"\d{1,3}\*?", line["text"].strip()) or not line.get("quad"):
+        match = re.fullmatch(r"[.·…]*\s*(\d{1,3})\*?", line["text"].strip())
+        if not match or not line.get("quad"):
             continue
-        x, y = np.asarray(line["quad"]).mean(axis=0)
+        box = np.asarray(line["quad"])
+        x, y = box[:, 0].max(), box[:, 1].mean()
         if x > width * 0.57:
             bins[round(40 * x / width)] += 1
-            candidates.append((x, y, int(line["text"].strip().rstrip("*"))))
+            candidates.append((x, y, int(match[1])))
     if not bins:
         return None, []
     col = max(bins, key=lambda k: bins[k - 1] + bins[k] + bins[k + 1])
@@ -530,36 +509,39 @@ def contents_column(record):
 
 def split_contents_refs(lines, rows):
     """Pair the title and a separately OCR'd number only on a verified contents page."""
+    titles = []
+    slopes = []
+    for line in lines:
+        text = line["text"].strip()
+        if not line.get("quad") or not re.search(r"[A-Za-z]{3}", text):
+            continue
+        q = np.asarray(line["quad"])
+        lead, tail = (q[0] + q[3]) / 2, (q[1] + q[2]) / 2
+        width = tail[0] - lead[0]
+        if width <= 0:
+            continue
+        titles.append((tail, text))
+        if width >= 50 and abs(tail[1] - lead[1]) <= width * 0.08:
+            slopes.append((tail[1] - lead[1]) / width)
+    slope = float(np.median(slopes)) if slopes else 0
     for x, y, number in rows:
         matches = []
-        for line in lines:
-            text = line["text"].strip()
-            if not line.get("quad") or len(heading_key(text).split()) < 2:
+        for tail, text in titles:
+            if not 5 < x - tail[0] < 520:
                 continue
-            q = np.asarray(line["quad"])
-            lead = (q[0] + q[3]) / 2
-            tail = (q[1] + q[2]) / 2
-            if lead[0] >= tail[0] or not 5 < x - tail[0] < 400:
-                continue
-            # Extrapolate along the printed row to allow a slightly skewed scan.
-            row_y = tail[1] + (x - tail[0]) * (tail[1] - lead[1]) / (tail[0] - lead[0])
+            row_y = tail[1] + (x - tail[0]) * slope
             if abs(y - row_y) <= 5:
-                matches.append((tail[0], text))
+                matches.append((abs(y - row_y), -tail[0], text))
         if matches:
-            yield max(matches)[1], number
+            yield min(matches)[2], number
 
 
 def audit(records, features, existing):
     issues = []
-    titles = Counter(t for f in features for t in f["headings"])
-    toc = []
-    refs = []
     last = None
     seen = {}
     folios = [feature["folio"] for feature in features]
     swaps = {}
-    contents_run = None
-    contents_pages = set()
     for k in range(1, len(folios) - 2):
         before, first, second, after = folios[k - 1 : k + 3]
         if before and [first, second, after] == [before + 2, before + 1, before + 3]:
@@ -605,6 +587,8 @@ def audit(records, features, existing):
             )
         if not lines and f["kind"] != "blank":
             issues.append(problem(n, "ocr", "Visible content without recognized text."))
+        if finding := prose_ocr_finding(n, lines):
+            issues.append(finding)
         low = [
             line
             for line in lines
@@ -641,11 +625,11 @@ def audit(records, features, existing):
             )
         elif f.get("possible_rotation"):
             issues.append(
-                problem(
+                dict(problem(
                     n,
                     "orientation_review",
                     f"Some text suggests a {f['possible_rotation']}° rotation, but the page contains mixed orientations. Compare the page in the overview.",
-                )
+                ), suggested_rotation=f["possible_rotation"])
             )
         sig = f["fingerprint"]
         if not placeholder and f["kind"] != "blank" and f["ink"] > 0.002 and int(sig, 16):
@@ -716,98 +700,10 @@ def audit(records, features, existing):
                         )
                     )
             last = n, num
-        contents_heading = any(
-            re.fullmatch(r"(?:table of )?(?:contents|index)", heading_key(line["text"]))
-            for line in lines[:8]
-        )
-        col, rows = contents_column(r) if contents_heading or contents_run else (None, [])
-        continuation = (
-            contents_run is not None and col is not None
-            and abs(col - contents_run) <= 1 and len(rows) >= 3
-            and max(f.get("sideways_labels", 0), bool(f["rotation"])) < 0.4
-        )
-        if contents_heading or continuation:
-            contents_pages.add(n)
-            contents_run = col if len(rows) >= 3 else None
-            if contents_heading and not continuation and not existing:
-                toc.append([1, "Index" if any(
-                    heading_key(line["text"]) == "index" for line in lines[:8]
-                ) else "Contents", n])
-            for line in lines:
-                m = re.match(
-                    r"(.{4,80}?)(?:\s*\.{2,}\s*|\s{2,})(\d{1,3})$", line["text"]
-                )
-                if m:
-                    refs.append((n, m[1].strip(), int(m[2]), True))
-            refs.extend((n, title, num, False) for title, num in split_contents_refs(lines, rows))
-            continue
-        contents_run = None
-        if sheet := f.get("sheet"):
-            if not existing:
-                toc.append([1, f"Sheet {sheet}", n])
-            continue
-        if f.get("rotation") in (90, 270) and f.get("sideways_labels", 0) >= 0.5:
-            continue
-        if (
-            not existing
-            and max(f.get("size", (0, 0))) < 950
-            and not (f.get("sideways_labels", 0) >= 0.4 and not f["rotation"])
-        ):
-            if title := centered_title(f.get("title_regions", []), titles):
-                toc.append([1, title, n])
-                continue
-            for heading in f.get("title_regions") or []:
-                title = heading["text"]
-                section = re.match(r"(?i)^(chapter|section|part)\b", title)
-                title_words = re.findall(r"[A-Za-z]{3,}", title)
-                if (
-                    titles[title] == 1
-                    and heading["y_pct"] <= (48 if section else 32)
-                    and len(title_words) >= 2
-                    and (section or title.isupper())
-                    and not re.match(r"(?i)^(fig(?:ure)?\b|table\b)", title)
-                    and not re.search(
-                        r"(?i)\b(?:third angle projection|drawn by|approved by|scale\s*[:=]|editor\s*:)\b",
-                        title,
-                    )
-                    and not re.search(
-                        r"(?i)\b(?:avenue|street|box)\b.*\b\d{5}\b|\b(?:property|proferty) of\b",
-                        title,
-                    )
-                    and not re.search(r"\d\s*(?:/|[xX×]|[\x22″])", title)
-                ):
-                    toc.append([1, title, n])
-                    break
-    unmatched = {}
-    observed = [f["folio"] for i, f in enumerate(features, 1) if i not in contents_pages and f["folio"]]
-    for n, title, num, explicit in refs:
-        key = heading_key(title)
-        if len(key.split()) < 2:
-            continue
-        matches = [
-            i
-            for i, r in enumerate(records, 1)
-            if i not in contents_pages
-            and features[i - 1]["folio"] in (None, num)
-            and f" {key} "
-            in f" {heading_key(' '.join(line['text'] for line in r['lines'][:35]))} "
-        ]
-        if len(matches) == 1:
-            if not existing:
-                toc = [t for t in toc if t[2] != matches[0]] + [[1, title, matches[0]]]
-        elif explicit:
-            unmatched.setdefault(n, []).append((title, num))
-    for n, entries in unmatched.items():
-        in_range = [(title, num) for title, num in entries if observed and min(observed) <= num <= max(observed)]
-        details = "; ".join(f"{title} (printed {num})" for title, num in (in_range or entries)[:4])
-        issues.append(
-            problem(
-                n, "toc",
-                f"{len(in_range or entries)} contents entries could not be matched. {details}",
-                "warning" if in_range else "info",
-            )
-        )
-    return issues, sorted(toc, key=lambda t: t[2])
+    from .navigation import resolve
+
+    navigation_issues, toc = resolve(records, features, existing)
+    return issues + navigation_issues, toc
 
 
 def candidate(pdf, obj, scan, rule, profile, scale):
@@ -886,7 +782,7 @@ def candidate(pdf, obj, scan, rule, profile, scale):
         ) + (" · 300 dpi" if scale < 0.999 else " · native")
 
 
-def process(draft, output, records, profile, update, check, work, resources):
+def process(draft, output, records, profile, update, check, work, resources, retry_rotated=None):
     from .files import atomic_json
     from .resources import require_memory
 
@@ -899,6 +795,8 @@ def process(draft, output, records, profile, update, check, work, resources):
             features.append(classify(page, records[idx], idx in (0, len(doc) - 1)))
         orient_sequence(features)
         orient_spreads(features)
+        if retry_rotated:
+            retry_rotated(features)
         recognize_bleed_through(doc, records, features)
         issues, toc = audit(list(reading_records(records, features)), features, doc.get_toc())
         issues.extend(plate_findings(doc, features, check))

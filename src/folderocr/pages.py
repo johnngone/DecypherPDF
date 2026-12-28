@@ -1,5 +1,6 @@
 """Process pages independently, keeping one OCR engine per child process."""
 
+import math
 import time
 from multiprocessing.util import Finalize
 
@@ -7,6 +8,17 @@ from .config import Profile, Resources
 from .parallel import worker_slot
 
 _processor = None
+
+
+def needs_rotated_ocr(record, turn):
+    if not turn:
+        return False
+    for line in record["added_lines"]:
+        start, end = line["quad"][:2]
+        angle = math.degrees(math.atan2(end[1] - start[1], end[0] - start[0]))
+        if 140 <= (angle + turn) % 360 <= 220 or line.get("warning"):
+            return True
+    return False
 
 
 class PageProcessor:
@@ -35,16 +47,18 @@ class PageProcessor:
         self.doc.close()
 
     def process(self, item):
-        number, angle = item
+        number, angle, *turn = item
         with worker_slot(
             self.paths.data if self.job_id else None,
             "ocr",
             self.resources.ocr_workers,
             self.job_id,
         ):
-            return self._process(number, angle)
+            return self._process(number, angle, *turn)
 
-    def _process(self, number, angle):
+    def _process(self, number, angle, turn=0):
+        import pymupdf as fitz
+
         from .pdf import affine, native_lines, raster_for_ocr, rotation_transform
 
         timer = time.perf_counter()
@@ -75,7 +89,14 @@ class PageProcessor:
                 page_memory_mb(page.rect.width, page.rect.height, profile.ocr_dpi),
                 self.resources,
             )
-            image, inverse, _ = raster_for_ocr(page, working, bool(existing))
+            # Recognize in reading orientation and return the new boxes in the
+            # same unrotated coordinates used by compression and plate assembly.
+            page.set_rotation(turn)
+            try:
+                image, inverse, _ = raster_for_ocr(page, working, bool(existing))
+                to_source = page.derotation_matrix
+            finally:
+                page.set_rotation(0)
             render_seconds = time.perf_counter() - begin
             if self.engine is None:
                 from .engine import Engine
@@ -100,6 +121,10 @@ class PageProcessor:
                 if line.get("warning"):
                     warnings.append(f"Page {number}: {line['warning']}")
                 line["quad"] = affine(line["quad"], inverse)
+                if turn:
+                    line["quad"] = [
+                        list(fitz.Point(point) * to_source) for point in line["quad"]
+                    ]
         if not existing and not ocr_lines:
             warnings.append(f"Page {number}: no text recognized")
         matrix, size = rotation_transform(

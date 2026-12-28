@@ -1,5 +1,6 @@
 """Single-file 7z originals; verify extracted bytes before removing any source."""
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -89,26 +90,40 @@ def prepare(snapshot, archive, level, expected, check=lambda: None, member_name=
 
 
 def verify_set(archive, members, check=lambda: None):
-    with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
-        for i, member in enumerate(members, 1):
-            target = Path(scratch) / str(i)
-            with target.open("wb") as writer:
-                run(
-                    [
-                        "x",
-                        "-so",
-                        "-spd",
-                        "-bd",
-                        "--",
-                        str(archive),
-                        f"{i:04d}/" + member["name"],
-                    ],
-                    check,
-                    stdout=writer,
-                )
-            if sha256(target) != member["sha256"]:
-                raise OSError(f"Archive member {i} failed verification")
-            target.unlink()
+    """Verify a solid archive in one decompression pass, without extracting paths."""
+    expected = {f"{i:04d}/{m['name']}": m["sha256"] for i, m in enumerate(members, 1)}
+    with tempfile.TemporaryFile(dir=Path(archive).parent) as listing:
+        run(["l", "-ba", "-slt", "-sccUTF-8", "--", str(archive)], check, stdout=listing)
+        listing.seek(0)
+        entries = listing.read().decode("utf-8-sig").replace("\r\n", "\n")
+    files = {}
+    for block in entries.split("\n\n"):
+        fields = dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line)
+        if not fields or fields.get("Folder") == "+" or fields.get("Attributes", "").startswith("D"):
+            continue
+        name = fields.get("Path", "").replace("\\", "/")
+        size = fields.get("Size", "")
+        if name in files or name not in expected or not size.isascii() or not size.isdecimal():
+            raise OSError("Unexpected member in original archive")
+        files[name] = int(size)
+    if files.keys() != expected.keys():
+        raise OSError("Original archive is missing source members")
+    with tempfile.TemporaryFile(dir=Path(archive).parent) as payload:
+        run(["x", "-so", "-bd", "--", str(archive)], check, stdout=payload)
+        payload.seek(0)
+        for name, size in files.items():
+            checksum = hashlib.sha256()
+            while size:
+                check()
+                chunk = payload.read(min(size, 1024 * 1024))
+                if not chunk:
+                    raise OSError("Original archive data is shorter than expected")
+                size -= len(chunk)
+                checksum.update(chunk)
+            if checksum.hexdigest() != expected[name]:
+                raise OSError(f"Archive member {name} failed verification")
+        if payload.read(1):
+            raise OSError("Original archive has excess data")
 
 
 def bundle_archive(members, archive, level=9, check=lambda: None):

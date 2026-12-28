@@ -175,6 +175,63 @@ def test_sparse_guard_leaves_normal_scripts_and_orientations_alone(text, quad):
     assert not sparse_line(text, quad)
 
 
+@pytest.mark.parametrize(
+    "body,other_score,candidate,changed",
+    [
+        (True, 0.64, "A complete continuation line", True),
+        (True, 0.92, "A complete continuation line", False),
+        (True, 0.64, "Possible", False),
+        (False, 0.64, "A complete continuation line", False),
+    ],
+)
+def test_high_confidence_sparse_reverse_retries_only_with_prose_context(
+    body, other_score, candidate, changed
+):
+    from types import SimpleNamespace
+
+    from folderocr.engine import Engine
+
+    widths = (260, 200, 280) if body else (30, 200, 30)
+    boxes = [
+        np.array([[10, y], [10 + w, y], [10 + w, y + 13], [10, y + 13]], dtype=float)
+        for y, w in zip((10, 25, 48), widths)
+    ]
+    words = (
+        ["A long readable line of prose", "t t", "Another complete line of prose"]
+        if body
+        else ["R14", "t t", "C16"]
+    )
+
+    class OCR:
+        crop_flips = [False, True, False]
+        retried_both = False
+
+        def __call__(self, image):
+            return SimpleNamespace(boxes=boxes, txts=words, scores=[0.99, 0.99, 0.99])
+
+        def crop_text_regions(self, image, requested):
+            assert np.allclose(requested[0], boxes[1])
+            return [image]
+
+        def recognize_txt(self, crops):
+            self.retried_both = len(crops) == 2
+            return SimpleNamespace(
+                txts=[candidate, "t t"] if self.retried_both else [candidate],
+                scores=[0.97, other_score] if self.retried_both else [0.97],
+            )
+
+    engine = object.__new__(Engine)
+    engine.ocr = OCR()
+    engine.device = "cpu"
+    lines = engine.recognize(np.zeros((80, 320, 3), dtype=np.uint8))
+    assert engine.ocr.retried_both == body
+    assert lines[0]["text"] == words[0] and lines[2]["text"] == words[2]
+    assert lines[1]["text"] == (candidate if changed else "t t")
+    assert ("warning" in lines[1]) != changed
+    expected = boxes[1] if changed else np.roll(boxes[1], -2, axis=0)
+    assert np.allclose(lines[1]["quad"], expected)
+
+
 def test_unresolved_line_stretch_is_bounded_in_pdf():
     import pymupdf as fitz
     from folderocr.pdf import add_text
@@ -194,6 +251,23 @@ def test_unresolved_line_stretch_is_bounded_in_pdf():
         doc.close()
     assert widths[0] > 300
     assert widths[1] < 100
+
+
+def test_quality_check_respects_display_rotation_and_ignores_sideways_labels():
+    from folderocr.ocr_quality import suspect_prose_lines
+
+    lines = []
+    for y, text in (
+        (10, "The first full line of instructions"),
+        (25, "These words appear reversed"),
+        (44, "The next full line of instructions"),
+    ):
+        vertical = [[-y, 10], [-y, 235], [-y - 13, 235], [-y - 13, 10]]
+        if y == 25:
+            vertical = vertical[2:] + vertical[:2]
+        lines.append({"text": text, "quad": vertical, "origin": "existing_ocr"})
+    assert not suspect_prose_lines(lines, include_reversed=True)
+    assert suspect_prose_lines(lines, include_reversed=True, rotation=90) == {1: True}
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,7 @@ def registered_plate(first, second):
     return compose(first, second, register(first, second))
 
 
-def register(first, second, *, min_agreement=0.64):
+def register(first, second, *, min_agreement=0.64, require_extension=True):
     factor = min(1, 1400 / max(*first.size, *second.size))
     detector = cv2.SIFT_create(nfeatures=3500, contrastThreshold=0.02)
     matcher = cv2.BFMatcher()
@@ -67,7 +67,7 @@ def register(first, second, *, min_agreement=0.64):
         raise ValueError("The overlapping detail does not agree")
     transform[:, 2] /= factor
     low, high, _ = joined_bounds(first.size, second.size, transform)
-    if max((high - low) / first.size) < 1.035:
+    if require_extension and max((high - low) / first.size) < 1.035:
         raise ValueError("Both scans cover the same area without an extension")
     return transform
 

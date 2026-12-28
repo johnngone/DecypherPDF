@@ -130,6 +130,106 @@ def test_combined(paths, studio):
     assert Path(job["bundle"][0]["path"]).exists()
 
 
+def test_rescan_compare_replace_and_publish(paths, studio, monkeypatch):
+    from folderocr import editions, engine, rescans, smart
+    from folderocr.pages import PageProcessor
+
+    client, db = studio
+    original = paths.data / "manual.pdf"
+    rescan = paths.data / "rescan.pdf"
+    with fitz.open() as doc:
+        for n, title in enumerate(("DRIVE GEAR", "CONTROL PARTS")):
+            page = doc.new_page(width=300, height=400)
+            page.insert_text((55, 40), title)
+            for k in range(12):
+                x = 35 + 15 * k
+                y = 70 + (18 if n else 11) * k
+                page.draw_rect(fitz.Rect(x, y, x + (9 if n else 58), y + 12))
+                page.insert_text((x, y + 10), str(15 + k), fontsize=8)
+            page.insert_text((45, 328), "COMPONENTS AND ADJUSTMENT")
+        doc.set_toc([[1, "CONTROL PARTS", 2]])
+        doc.save(original)
+        with fitz.open() as replacement:
+            replacement.insert_pdf(doc, from_page=1, to_page=1)
+            replacement[0].set_rotation(180)
+            replacement.save(rescan)
+
+    resp = client.post("/api/upload", files=[("files", ("manual.pdf", original.read_bytes()))],
+                       data={"profile": "smart"})
+    job_id = resp.json()["jobs"][0]["id"]
+    process_job(job_id, paths, engine_factory=FakeEngine)
+    job = db.get(job_id)
+    output = Path(job["outputs"]["pdf"])
+    original_output = sha256(output)
+    url = "/api/v1/documents/" + job_id
+    initial = client.get(url).json()
+    response = client.post(url + "/rescan", files={"file": ("rescan.pdf", rescan.read_bytes())},
+                           data={"rev": initial["rev"]})
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    match = preview["matches"][0]["candidates"][0]
+    assert match["page"] == 2 and match["turn"] == 180
+    original_signature = rescans.page_signature
+    calls = []
+
+    def counted(image):
+        calls.append(1)
+        return original_signature(image)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rescans, "page_signature", counted)
+        response = client.post(url + "/rescan", files={"file": ("rescan.pdf", rescan.read_bytes())},
+                               data={"rev": initial["rev"]})
+        assert response.status_code == 200, response.text
+        assert len(calls) == 1
+        preview = response.json()
+    target = url + "/rescan/" + preview["token"]
+    assert client.get(target + "/1", params={"rev": initial["rev"], "turn": 180}).content.startswith(b"\x89PNG")
+    assert client.post(target + "/apply", data={"rev": initial["rev"]+1, "at": 2,
+                                                "scan_page": 1, "turn": 180}).status_code == 409
+    monkeypatch.setattr(engine, "Engine", FakeEngine)
+    rotations_at_ocr = []
+    process = PageProcessor.process
+
+    def observe_rotation(processor, item):
+        rotations_at_ocr.append(processor.doc[item[0] - 1].rotation)
+        return process(processor, item)
+
+    monkeypatch.setattr(PageProcessor, "process", observe_rotation)
+    response = client.post(target + "/apply", data={"rev": initial["rev"], "at": 2,
+                                                   "scan_page": 1, "turn": 180})
+    assert response.status_code == 200, response.text
+    assert rotations_at_ocr == [0]
+    draft = response.json()
+    assert draft["pages"][1]["id"] == initial["pages"][1]["id"]
+    assert draft["pages"][1]["source"] == "rescan.pdf"
+    assert draft["outline"] == initial["outline"]
+    assert sha256(output) == original_output
+
+    def edit(state, action):
+        response = client.post(url + "/edit", json={"rev": state["rev"], "op": {"action": action}})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    undone = edit(draft, "undo")
+    assert undone["pages"][1]["source"] == "manual.pdf"
+    draft = edit(undone, "redo")
+    draft = edit(draft, "recheck")
+    with monkeypatch.context() as patch:
+        def unexpected(*_):
+            pytest.fail("Recheck rendered a page whose geometry was already cached")
+        patch.setattr(smart, "classify", unexpected)
+        draft = edit(draft, "recheck")
+    edit(draft, "publish")
+    assert sha256(output) != original_output
+    with fitz.open(output) as pdf:
+        assert pdf.get_toc() == [[1, "CONTROL PARTS", 2]]
+        assert "CONTROL PARTS" in pdf[1].get_text()
+    saved = editions.read(paths.data / "library" / job_id / "state.json")
+    archives.verify_set(Path(job["archive"]), [saved["members"][k] for k in saved["archived"]])
+    assert [saved["members"][k]["sha256"] for k in saved["archived"]] == [sha256(original), sha256(rescan)]
+
+
 def test_password_and_offline(paths, studio):
     client, db = studio
     url = "/api/v1/assistant"

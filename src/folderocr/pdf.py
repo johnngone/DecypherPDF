@@ -139,6 +139,11 @@ def span_quad(span):
 AUTHORED_FONT_NAMES = {"DPFTextLatin", "DPFTextUnicode", "OCRLatin", "OCRUnicode"}
 
 
+def is_app_text_font(alias):
+    name, separator, suffix = alias.partition("_")
+    return name in AUTHORED_FONT_NAMES and (not separator or suffix.isdecimal())
+
+
 def placed_text_quad(span):
     """Recover the line box from the baseline and font metrics used by add_text."""
     ascender, descender = span["ascender"], span["descender"]
@@ -171,7 +176,7 @@ def native_lines(page, include_hidden=False, include_authored=False):
         {
             name.split("+", 1)[-1]
             for _, _, _, name, alias, *_ in page.get_fonts()
-            if alias in AUTHORED_FONT_NAMES
+            if is_app_text_font(alias)
             and alphanumeric_font(name).endswith("notosansregular")
         }
         if include_authored
@@ -309,7 +314,8 @@ def add_text(page, lines, invisible=True):
     if not lines:
         return
     primary, fallback = fonts()
-    inserted = set()
+    existing = {font[4] for font in page.get_fonts()}
+    inserted = {}
     for line in lines:
         text = line["text"].replace("\n", " ").replace("\r", " ").strip()
         if not text:
@@ -329,10 +335,17 @@ def add_text(page, lines, invisible=True):
         if not invisible:
             name = "DPFTextLatin" if font is primary else "DPFTextUnicode"
         if name not in inserted:
+            # A stripped text layer can leave behind a subset font with this name.
+            # Use a fresh resource so character codes match the newly embedded font.
+            alias = name
+            suffix = 1
+            while alias in existing:
+                alias = f"{name}_{suffix}"
+                suffix += 1
             page.insert_font(
-                fontname=name, fontbuffer=font.buffer, set_simple=font is primary
+                fontname=alias, fontbuffer=font.buffer, set_simple=font is primary
             )
-            inserted.add(name)
+            inserted[name] = alias
         size = height / (font.ascender - font.descender)
         sx = width / max(font.text_length(text, fontsize=size), 0.01)
         if line.get("warning") and line["origin"] == "ocr":
@@ -342,7 +355,7 @@ def add_text(page, lines, invisible=True):
         page.insert_text(
             point,
             text,
-            fontname=name,
+            fontname=inserted[name],
             fontsize=size,
             morph=(point, matrix),
             render_mode=3 if invisible else 0,

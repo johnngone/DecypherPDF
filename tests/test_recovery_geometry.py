@@ -1,3 +1,4 @@
+import json
 import math
 from pathlib import Path
 import shutil
@@ -80,6 +81,68 @@ def test_form_xobject_visible_text_survives(tmp_path):
         assert "NATIVE FORM TEXT" in d[0].get_text()
         assert "OLD FORM OCR" not in d[0].get_text()
         assert d[0].get_pixmap().samples == before
+
+
+def test_correcting_ocr_preserves_other_text_from_subset_fonts(tmp_path):
+    from folderocr.editions import lines_for, transform
+
+    original = tmp_path / "original.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        add_text(
+            page,
+            [
+                {"text": "Bad OCR", "quad": [[20, 20], [100, 20], [100, 32], [20, 32]]},
+                {"text": "g\u2022", "quad": [[20, 40], [70, 40], [70, 52], [20, 52]]},
+            ],
+        )
+        doc.subset_fonts()
+        doc.save(original)
+    row = dict(index=0, asset="base", turn=0)
+    transform(
+        None, tmp_path, {}, {"outputs": {"pdf": str(original)}}, row,
+        {"action": "correct", "line": 0, "before": "Bad OCR", "text": "Corrected OCR"},
+    )
+    with fitz.open(tmp_path / (row["asset"] + ".pdf")) as result:
+        assert [line["text"] for line in lines_for(result[0])] == ["Corrected OCR", "g\u2022"]
+        assert any(font[4] == "OCRUnicode_1" for font in result[0].get_fonts())
+
+
+def test_smart_preservation_flags_reversed_sparse_prose(paths, db):
+    from folderocr.editions import lines_for
+
+    source = paths.input / "preserved OCR.pdf"
+    words = [
+        "Readable text before the broken line",
+        "t t",
+        "Readable text after the broken line",
+    ]
+    with fitz.open() as doc:
+        page = doc.new_page()
+        lines = []
+        for text, y, width in zip(words, (40, 55, 76), (250, 195, 270)):
+            quad = [[60, y], [60 + width, y], [60 + width, y + 14], [60, y + 14]]
+            lines.append(
+                {"text": text, "quad": quad[2:] + quad[:2] if text == "t t" else quad}
+            )
+        add_text(page, lines)
+        doc.save(source)
+    profile = {
+        **db.profiles()["smart"],
+        "existing_text": "skip",
+        "deskew": "off",
+        "image_mode": "preserve",
+        "auto_layout": False,
+    }
+    job = db.enqueue(source, source.name, fingerprint(source), "smart", profile_snapshot=profile)
+    process_job(job["id"], paths, engine_factory=FakeEngine)
+    result = db.get(job["id"])
+    assert result["state"] == "completed", result["error"]
+    with fitz.open(result["outputs"]["pdf"]) as doc:
+        assert [line["text"] for line in lines_for(doc[0])] == words
+    analysis = json.loads((paths.work / job["id"] / "analysis.json").read_text(encoding="utf-8"))
+    flags = [f for f in analysis["findings"] if f["code"] == "recognition"]
+    assert len(flags) == 1 and flags[0]["page"] == 1 and flags[0]["level"] == "warning"
 
 
 def test_no_text_warns_and_archive_hash_matches(paths, db):

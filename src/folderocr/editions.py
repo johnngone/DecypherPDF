@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import closing
@@ -19,10 +20,10 @@ from . import archives
 from .files import atomic_json, contained, sha256, sync_dir, verified_copy
 from .naming import validate_job_paths
 from .pdf import (
-    AUTHORED_FONT_NAMES,
     add_text,
     alphanumeric_font,
     image_to_pdf,
+    is_app_text_font,
     native_lines,
     strip_invisible_text,
 )
@@ -229,17 +230,18 @@ def save(root, state, db):
     state["rev"] += 1
     atomic_json(root / "state.json", state)
     ids = {r["id"] for r in current(state)["rows"]}
-    db.update(
-        root.name,
+    updates = dict(
         draft=state["cursor"] != state["published"],
         revision=state["rev"],
-        finding_count=sum(
+        note_count=sum(not n.get("resolved") for n in state["notes"]),
+    )
+    if not updates["draft"]:
+        updates["finding_count"] = sum(
             1
             for i in state["findings"]
             if not i.get("status") and i["row"] in ids and i.get("level") == "warning"
-        ),
-        note_count=sum(not n.get("resolved") for n in state["notes"]),
-    )
+        )
+    db.update(root.name, **updates)
 
 
 def describe(state):
@@ -357,7 +359,7 @@ def authored_aliases(page):
     return {
         "/" + alias
         for _, _, _, name, alias, *_ in page.get_fonts()
-        if alias in AUTHORED_FONT_NAMES
+        if is_app_text_font(alias)
         and alphanumeric_font(name).endswith("notosansregular")
     }
 
@@ -525,7 +527,7 @@ def stitch_translated(first, second):
     return canvas
 
 
-def reocr(paths, job, path, idx, target):
+def reocr(paths, job, path, idx, target, rotation=None):
     from .pages import PageProcessor
 
     profile = {**job["profile"], "existing_text": "replace", "deskew": "off"}
@@ -533,6 +535,8 @@ def reocr(paths, job, path, idx, target):
     try:
         with pikepdf.open(path) as pdf, pikepdf.new() as one:
             one.pages.append(pdf.pages[idx])
+            if rotation is not None:
+                one.pages[0].obj.Rotate = rotation % 360
             strip_invisible_text(one, one.pages[0])
             one.save(tmp)
         with closing(
@@ -554,9 +558,8 @@ def transform(paths, root, state, job, row, op, other=None):
     target = root / (key + ".pdf")
     old = asset(root, job, row)
     if action == "ocr":
-        reocr(paths, job, old, row["index"], target)
-        with fitz.open(old) as doc:
-            row["turn"] = (row["turn"] - doc[row["index"]].rotation) % 360
+        reocr(paths, job, old, row["index"], target, rotation=row["turn"])
+        row["turn"] = 0
     elif action == "add_text":
         text = str(op.get("text", "")).strip()
         if not text or len(text) > 500 or "\n" in text or "\r" in text:
@@ -824,7 +827,7 @@ def edit(paths, root, state, job, op):
     )
 
 
-def attach(paths, root, state, job, member, at, replace):
+def attach(paths, root, state, job, member, at, replace, scan_page=None, turn=0):
     v = copy.deepcopy(current(state))
     rows = v["rows"]
     if not 1 <= at <= len(rows) + (not replace):
@@ -833,10 +836,14 @@ def attach(paths, root, state, job, member, at, replace):
     added = []
     with fitz.open(source) as doc:
         member["count"] = len(doc)
-        for n, page in enumerate(doc):
+        if scan_page is not None and not 1 <= scan_page <= len(doc):
+            raise ValueError("Rescan page outside document")
+        numbers = range(len(doc)) if scan_page is None else [scan_page - 1]
+        for n in numbers:
+            page = doc[n]
             key = uid()
             target = root / (key + ".pdf")
-            reocr(paths, job, source, n, target)
+            reocr(paths, job, source, n, target, rotation=page.rotation + turn)
             added.append(
                 dict(
                     id=uid(),
@@ -845,7 +852,9 @@ def attach(paths, root, state, job, member, at, replace):
                     asset=key,
                     index=0,
                     turn=0,
-                    size=[page.rect.width, page.rect.height],
+                    source_turn=turn,
+                    size=[page.rect.height, page.rect.width] if turn % 180
+                    else [page.rect.width, page.rect.height],
                     region=[0, 0, 1, 1],
                 )
             )
@@ -896,33 +905,50 @@ def assemble_draft(root, job, v, target):
 
 def recheck(root, state, job):
     """Recompute sequence and geometry against the current draft in reading order."""
-    from .smart import audit, classify, problem
-    from contextlib import ExitStack, nullcontext
+    from .smart import audit, classify, heading_key, problem
+    from contextlib import ExitStack
 
     version = current(state)
     rows = version["rows"]
     records, features = [], []
+    cache = root / "review-cache"
+    cache.mkdir(exist_ok=True)
     with ExitStack() as stack:
-        base = stack.enter_context(fitz.open(asset(root, job, {"asset": "base"})))
+        docs = {}
+        stamps = {}
         for i, row in enumerate(rows):
-            with (
-                nullcontext(base)
-                if row["asset"] == "base"
-                else fitz.open(asset(root, job, row))
-            ) as doc:
-                page = doc[row["index"]]
+            path = asset(root, job, row)
+            if path not in stamps:
+                stat = path.stat()
+                stamps[path] = f"{stat.st_size}-{stat.st_mtime_ns}"
+            cover = len(rows) > 1 and i in (0, len(rows) - 1)
+            check = cache / f"1-{row['asset']}-{row['index']}-{row['turn']}-{int(cover)}-{stamps[path]}.json"
+            try:
+                saved = read(check)
+            except (OSError, ValueError):
+                saved = None
+            if saved is None:
+                if path not in docs:
+                    docs[path] = stack.enter_context(fitz.open(path))
+                page = docs[path][row["index"]]
                 page.set_rotation(row["turn"])
-                record = {"lines": lines_for(page)}
-                records.append(record)
-                features.append(
-                    classify(page, record, len(rows) > 1 and i in (0, len(rows) - 1))
-                )
+                record = {"lines": lines_for(page), "size_pt": [page.rect.width, page.rect.height]}
+                saved = [record, classify(page, record, cover)]
+                atomic_json(check, saved)
+            records.append(saved[0])
+            features.append(saved[1])
     found, _ = audit(records, features, version["outline"])
     positions = {r["id"]: n for n, r in enumerate(rows, 1)}
+    inherited = {(title, key) for _, title, key in state["versions"][0]["outline"]}
     for _, title, key in version["outline"]:
         n = positions[key]
-        text = " ".join(line["text"] for line in records[n - 1]["lines"])
-        if title.casefold() not in " ".join(text.split()).casefold():
+        # Existing bookmarks can describe a page or point at an illustration.
+        if (title, key) in inherited and rows[n - 1]["asset"] == "base":
+            continue
+        if re.fullmatch(r"(?i)(front cover|back cover|title page|sheet \d+|document[_ -]\d+[_ -]\d+)", title):
+            continue
+        text = heading_key(" ".join(line["text"] for line in records[n - 1]["lines"]))
+        if f" {heading_key(title)} " not in f" {text} ":
             found.append(problem(n, "bookmark", f"Check bookmark destination: {title}"))
     old = {(f["row"], f["code"], f["message"]): f for f in state["findings"]}
     for row, feature in zip(rows, features):
@@ -931,11 +957,13 @@ def recheck(root, state, job):
             feature["encoding"] = state["features"][row["original"] - 1]["encoding"]
         row["analysis"] = feature
     state["findings"] = []
+    recomputed = set()
     for f in found:
         key = rows[f["page"] - 1]["id"]
         if paired := f.pop("paired_page", None):
             f["peer"] = rows[paired - 1]["id"]
         previous = old.get((key, f["code"], f["message"]), {})
+        recomputed.add((key, f["code"], f["message"]))
         state["findings"].append(
             dict(
                 f,
@@ -945,6 +973,8 @@ def recheck(root, state, job):
             )
         )
     for (key, code, message), f in old.items():
+        if (key, code, message) in recomputed:
+            continue
         if (
             code == "plate_pair"
             and key in positions
