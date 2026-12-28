@@ -1,3 +1,8 @@
+# DecypherPDF 0.3.1
+
+- Compare matching front and back cover scans locally and propose a draft removal.
+- Keep document edit permissions when retrying an earlier chat request.
+
 # DecypherPDF 0.3.0
 
 - Let document chat propose a page move or removal when asked to select and position a cover.

@@ -7,6 +7,29 @@ import pymupdf as fitz
 from PIL import Image, ImageDraw
 
 
+def first_cover_is_preferred(open_page, last):
+    """Check matching cover images locally before proposing removal of the last page."""
+    import cv2
+    import numpy as np
+
+    scans = []
+    for number in (1, last):
+        doc, page = open_page(number)
+        with doc:
+            zoom = 400 / page.rect.width
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
+            scans.append(np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width))
+    first, end = scans
+    if abs(first.shape[0] - end.shape[0]) > 8 or min(first.shape[0], end.shape[0]) < 150:
+        return False
+    for source, target in ((first, end), (end, first)):
+        template = source[12:-12, 12:-12]
+        if template.std() < 12 or cv2.matchTemplate(target, template, cv2.TM_CCOEFF_NORMED).max() < 0.80:
+            return False
+    sharpness = [cv2.Laplacian(scan[35:-35, 35:-35], cv2.CV_64F).var() for scan in scans]
+    return sharpness[0] >= 0.99 * sharpness[1]
+
+
 def contact_sheet(open_page, numbers, small=False):
     """Render actual draft pages at a consistent scale, with their PDF page numbers."""
     columns = 4

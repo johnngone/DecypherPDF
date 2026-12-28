@@ -405,6 +405,7 @@ def test_assistant_scope_and_local_commands():
     from folderocr.assistant import (
         READ_ACTIONS,
         allowed_actions,
+        retry_page_request,
         simple_edit,
         tool_spec,
     )
@@ -421,6 +422,15 @@ def test_assistant_scope_and_local_commands():
     }
     assert simple_edit("Do not rotate page 8 by 90 degrees", 1) is None
     assert allowed_actions("How do I delete PDF page 3?") == READ_ACTIONS
+    cover = "Compare both covers and pick the better one to serve as the 1st page."
+    assert retry_page_request("try now", [
+        {"role": "user", "content": cover},
+        {"role": "user", "content": "Yes"},
+        {"role": "assistant", "content": "Use page 1."},
+    ]) == cover
+    assert retry_page_request("try now", [
+        {"role": "user", "content": "Trash the file"},
+    ]) == "try now"
     assert (
         "trash"
         not in tool_spec(allowed_actions("Add a bookmark on page 4"))["function"][
@@ -573,6 +583,25 @@ def test_chat_cover_proposal_and_yes(paths, studio, monkeypatch):
     response = client.post(url + "/chat", json={**body, "rev": draft["rev"], "message": "Yes"})
     assert response.status_code == 200
     assert len(response.json()["pages"]) == 1 and len(calls) == 1
+
+
+def test_local_cover_comparison_requires_matching_scans():
+    from folderocr.layout import first_cover_is_preferred
+
+    with fitz.open() as pdf:
+        for heading in ("AMUE", "Different manual", "AMUE"):
+            page = pdf.new_page(width=400, height=500)
+            page.insert_text((34, 140), heading, fontsize=40)
+            if heading == "AMUE":
+                page.draw_rect(fitz.Rect(35, 180, 365, 350), fill=(0, 0, 0))
+        source = pdf.tobytes()
+
+    def open_page(number):
+        document = fitz.open(stream=source, filetype="pdf")
+        return document, document[number - 1]
+
+    assert first_cover_is_preferred(open_page, 3)
+    assert not first_cover_is_preferred(open_page, 2)
 
 
 def test_stitch_matches_only_shared_edge():

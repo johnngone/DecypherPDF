@@ -241,6 +241,23 @@ def approved_page_change(previous, revision):
     return None
 
 
+def retry_page_request(message, history):
+    """Retry a prior document request without inheriting file permissions."""
+    if not re.fullmatch(r"\s*(?:try now|try again|retry)[.!]?\s*", message, re.I):
+        return message
+    for entry in reversed(history):
+        if entry.get("role") != "user":
+            continue
+        prior = entry.get("content", "")
+        if is_approval(prior) or re.fullmatch(r"\s*(?:try now|try again|retry)[.!]?\s*", prior, re.I):
+            continue
+        allowed = allowed_actions(prior)
+        if allowed > READ_ACTIONS and not (allowed & FILE_ACTIONS):
+            return prior
+        break
+    return message
+
+
 def allowed_actions(question):
     if (
         re.search(r"\b(?:pick|choose|select)\b", question, re.I)

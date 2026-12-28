@@ -15,7 +15,7 @@ from . import assistant as ai
 from . import editions as ed
 from .config import Profile
 from .files import SUPPORTED, contained, fingerprint, sha256
-from .layout import contact_sheet, evidence
+from .layout import contact_sheet, evidence, first_cover_is_preferred
 from .naming import safe_value
 
 PREFIX = "/api/v1"
@@ -472,6 +472,35 @@ def install(app, service, get_job, original, lock):
             history = [
                 dict(role=m["role"], content=m["content"]) for m in s["messages"][-6:]
             ]
+            request = ai.retry_page_request(question, s["messages"])
+            wording = request.casefold()
+            words = {word.strip(".,!?") for word in wording.split()}
+            if (
+                len(v["rows"]) >= 3
+                and {"compare", "cover", "last"} <= words
+                and words & {"pick", "choose", "select"}
+                and words & {"first", "1st"}
+                and "remove" in ai.allowed_actions(request)
+                and not any(
+                    phrase in wording
+                    for phrase in ("keep both", "do not delete", "do not remove", "don't delete", "don't remove")
+                )
+                and first_cover_is_preferred(
+                    lambda i: ed.page_pdf(root, s, job, row_at(s, i)), len(v["rows"])
+                )
+            ):
+                last = len(v["rows"])
+                s["messages"].extend([
+                    dict(role="user", content=question, page=n),
+                    dict(
+                        role="assistant",
+                        content=f"The first and last cover scans closely match. Page 1 is at least as sharp in the visual comparison. I suggest keeping page 1 and removing page {last} from the draft. Reply Yes to apply it.",
+                        operation=dict(action="remove", page=last),
+                        revision=s["rev"] + 1,
+                    ),
+                ])
+                ed.save(root, s, db)
+                return ed.describe(s)
             info = {k: context[k] for k in ("outline", "notes", "findings")}
             whole = body.get("scope") == "document"
             if not whole:
@@ -520,7 +549,7 @@ def install(app, service, get_job, original, lock):
                     )
 
             prompt = (
-                f"PDF page {n} of {len(v['rows'])}. Scope {body.get('scope', 'page')}. Selected rectangle {body.get('rect')}. User request: {question}\nDocument data: "
+                f"PDF page {n} of {len(v['rows'])}. Scope {body.get('scope', 'page')}. Selected rectangle {body.get('rect')}. User request: {request}\nDocument data: "
                 + json.dumps(info)[:5500]
                 + json.dumps(excerpt(n))[:6500]
             )
@@ -540,8 +569,8 @@ def install(app, service, get_job, original, lock):
                 )
                 if image_pages:
                     prompt += f"\nAttached contact sheet contains PDF pages {image_pages[0]} to {image_pages[-1]} only."
-        allowed = ai.allowed_actions(question)
-        direct = ai.simple_edit(question, n) if not image else None
+        allowed = ai.allowed_actions(request)
+        direct = ai.simple_edit(request, n) if not image and request == question else None
         reply = (
             dict(
                 role="assistant",
