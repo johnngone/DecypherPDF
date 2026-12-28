@@ -8,13 +8,17 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
-The published image is `ghcr.io/johnngone/decypherpdf:0.4.0`. The [v0.4.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.4.0) includes Compose and the `decypherpdf.xml` Unraid template. For an existing Unraid install, update the Repository field and keep the current folder mappings.
+The [v0.4.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.4.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.4.0`.
 
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
-1. Choose four separate writable folders. The Compose defaults use `folders/input`, `folders/output`, `folders/originals` and `folders/data`. On Linux, create them under the account chosen for PUID and PGID and adjust those values in `compose.yaml` to match.
-2. Run `docker compose up -d --build`. The first build downloads and verifies the OCR models. No provider account is required.
+1. Download `compose.yaml` from the release. Choose four separate writable folders. The Compose defaults use `folders/input`, `folders/output`, `folders/originals` and `folders/data`. On Linux, create them under the account chosen for PUID and PGID and adjust those values in `compose.yaml` to match.
+2. From the folder containing `compose.yaml`, run `docker compose up -d --no-build --pull always` to run the published image.
 3. Open [DecypherPDF](http://localhost:18081). Drop in a test PDF and open its entry in History.
+
+If you have a source checkout, run `docker compose up -d --build` to build locally. The build downloads and verifies the OCR models.
+
+When upgrading a Compose install from v0.3.x, run `docker compose stop decypher-pdf` with the old Compose file first. Then upgrade the file in the same directory, preserve your volume mappings, and start the new `decypherpdf` service.
 
 **Use copies for the watch folder.** After the output is written and the archive is verified, DecypherPDF removes the unchanged input from the watch folder. It leaves a changed input in place for another job. Browser uploads work on server-side copies.
 
@@ -27,7 +31,15 @@ Use a trusted network. The service opens on port 18081. Set a password in **Sett
 
 Use **Settings → Folders** to select subfolders within the mounts and test write access. Keep the data directory on local storage suitable for SQLite. Keep a backup of all four folders together, with the service stopped. A document with several revisions can need substantially more space than its final PDF.
 
-The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVIDIA, expose the GPU to Docker and set `NVIDIA_VISIBLE_DEVICES=all`. See the commented option in Compose. The Unraid template points to the versioned container tag and requires that image to have been built or published.
+The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVIDIA, expose the GPU to Docker and set `NVIDIA_VISIBLE_DEVICES=all`. See the commented option in Compose.
+
+## Install on Unraid
+
+1. Download `decypherpdf.xml` from the release and save it on the Unraid boot drive as `/boot/config/plugins/dockerMan/templates-user/my-decypherpdf.xml`.
+2. Open **Docker → Add Container**, select **decypherpdf**, and set a free host port for container port `8080`.
+3. Set all four folder mappings shown above and click **Apply**.
+
+To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.4.0`. Keep the existing port and folder mappings. Earlier releases remain available under `ghcr.io/johnngone/decypher-pdf`.
 
 ## Scan and review
 
