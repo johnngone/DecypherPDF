@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -15,13 +16,61 @@ import re
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
+from pydantic_core import PydanticCustomError
 
 from .config import StrictModel
 from .files import atomic_json
 
 
+HOSTED_ENDPOINTS = {"api.deepseek.com", "api.openai.com", "openrouter.ai", "ollama.com"}
+HOSTED_MODE_MESSAGE = "Use Cloud mode for this hosted API endpoint."
+
+
+def endpoint_policy(mode, parsed, allow_http):
+    hostname = (parsed.hostname or "").rstrip(".")
+    if mode == "local" and hostname in HOSTED_ENDPOINTS:
+        raise PydanticCustomError("hosted_endpoint_requires_cloud", HOSTED_MODE_MESSAGE)
+    if mode == "cloud" and parsed.scheme != "https":
+        raise PydanticCustomError(
+            "cloud_endpoint_requires_https", "Hosted endpoints require HTTPS."
+        )
+    if parsed.scheme == "http" and not allow_http:
+        raise PydanticCustomError(
+            "http_endpoint_requires_opt_in",
+            "Enable Allow insecure HTTP to use this local endpoint.",
+        )
+
+
+def mode_for_endpoint(url, saved):
+    if not isinstance(url, str):
+        return "cloud"
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return "cloud"
+    if not host or host in HOSTED_ENDPOINTS:
+        return "cloud"
+    config = saved["config"]
+    if url.rstrip("/") == config["url"].rstrip("/"):
+        previous = (
+            saved.get("online_mode") if config["mode"] == "offline" else config["mode"]
+        )
+        if previous in {"local", "cloud"}:
+            return previous
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        local = "." not in host or host.endswith(
+            (".local", ".lan", ".internal", ".home.arpa")
+        )
+    else:
+        local = address.is_private or address.is_loopback or address.is_link_local
+    return "local" if local else "cloud"
+
+
 class Assistant(StrictModel):
     mode: Literal["offline", "local", "cloud"] = "offline"
+    allow_http: bool = False
     url: str = ""
     model: str = ""
     automatic: bool = True
@@ -42,12 +91,11 @@ class Assistant(StrictModel):
                 or parsed.password
                 or parsed.query
                 or parsed.fragment
-                or self.mode == "cloud"
-                and parsed.scheme != "https"
             ):
                 raise ValueError(
                     "Use a base URL without credentials. Cloud requires HTTPS."
                 )
+            endpoint_policy(self.mode, parsed, self.allow_http)
             if not self.model.strip():
                 raise ValueError("Enter a model name")
         return self
@@ -61,11 +109,16 @@ class Setup(StrictModel):
 
 def load(paths):
     path = paths.data / "assistant.secret"
-    return (
-        json.loads(path.read_text(encoding="utf8"))
-        if path.exists()
-        else {"config": Assistant().model_dump()}
+    if not path.exists():
+        return {"config": Assistant().model_dump()}
+    saved = json.loads(path.read_text(encoding="utf8"))
+    config = saved["config"]
+    # Existing Local HTTP setups already allowed this transport.
+    config.setdefault(
+        "allow_http",
+        config["mode"] == "local" and config["url"].lower().startswith("http://"),
     )
+    return saved
 
 
 def public(paths):
@@ -84,8 +137,14 @@ def digest(password, salt):
 def connection(paths, value):
     a = load(paths)
     config = value.config.model_dump()
-    if a["config"]["url"].rstrip("/") != config["url"].rstrip("/"):
+    previous = a["config"]
+    if previous["url"].rstrip("/") != config["url"].rstrip("/"):
         a.pop("key", None)
+        a.pop("online_mode", None)
+    elif config["mode"] == "offline" and previous["mode"] != "offline":
+        a["online_mode"] = previous["mode"]
+    if config["mode"] != "offline":
+        a.pop("online_mode", None)
     a["config"] = config
     if value.key is not None:
         a["key"] = value.key.get_secret_value().strip()
@@ -121,6 +180,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def request(a, route, payload=None):
+    config = a["config"]
+    endpoint_policy(
+        config.get("mode"), urlsplit(config["url"]), config.get("allow_http", False)
+    )
     headers = {"Content-Type": "application/json"}
     if a.get("key"):
         headers["Authorization"] = "Bearer " + a["key"]

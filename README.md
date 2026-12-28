@@ -8,7 +8,7 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
-The [v0.4.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.4.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.4.0`.
+The [v0.5.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.5.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.5.0`.
 
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
@@ -39,7 +39,7 @@ The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVI
 2. Open **Docker → Add Container**, select **decypherpdf**, and set a free host port for container port `8080`.
 3. Set all four folder mappings shown above and click **Apply**.
 
-To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.4.0`. Keep the existing port and folder mappings. Earlier releases remain available under `ghcr.io/johnngone/decypher-pdf`.
+To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.5.0`. Keep the existing port and folder mappings.
 
 ## Scan and review
 
@@ -57,7 +57,7 @@ A combined archive contains unchanged source files in numbered folders. A source
 
 ## Optional document assistant
 
-Open **Settings → Assistant**. Select local or cloud, enter an OpenAI-compatible base URL and model ID, and supply a key if needed. Save, reopen the settings and test the saved connection. The endpoint must be reachable from the server. With containers, localhost refers to the container itself.
+Open **Settings → Assistant** and turn on **Enable AI**. Pick a provider preset or enter an OpenAI-compatible base URL, model ID and API key. Hosted endpoints use HTTPS and the cloud budget and image-sharing settings. Turn on **Allow insecure HTTP on trusted local servers** if your own Ollama or another local server uses an HTTP URL. DecypherPDF preserves permission for existing local HTTP configurations. The endpoint must be reachable from the DecypherPDF server. With containers, localhost refers to the container itself.
 
 Presets cover Ollama, OpenAI, DeepSeek and OpenRouter. Check model availability, tool support and pricing for your account. Enter your own per-million-token rates and document and monthly spending limits. Estimates are local safeguards and can differ from provider billing. Set provider-side limits as well.
 

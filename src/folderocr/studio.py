@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from fastapi import Body, Form, HTTPException, Request, UploadFile
+from fastapi import Body, Depends, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
@@ -104,15 +104,35 @@ def install(app, service, get_job, original, lock):
     def prefs():
         return ai.public(paths)
 
-    @app.put(PREFIX + "/assistant")
-    async def configure(request: Request):
+    async def read_assistant_setup(request: Request):
+        body = await request.json()
+        if isinstance(body, dict) and "enabled" in body:
+            enabled = body.pop("enabled")
+            config = body.get("config")
+            if not isinstance(enabled, bool) or not isinstance(config, dict):
+                raise ValueError("Check the AI toggle and provider settings.")
+            config["mode"] = (
+                ai.mode_for_endpoint(config.get("url"), ai.load(paths))
+                if enabled
+                else "offline"
+            )
         try:
-            value = ai.Setup.model_validate(await request.json())
-        except ValidationError:
+            return ai.Setup.model_validate(body)
+        except ValidationError as error:
+            for item in error.errors(include_input=False):
+                if item["type"] in {
+                    "hosted_endpoint_requires_cloud",
+                    "cloud_endpoint_requires_https",
+                    "http_endpoint_requires_opt_in",
+                }:
+                    raise ValueError(item["msg"]) from None
             raise ValueError(
                 "Check provider settings and URL. Cloud providers require HTTPS."
             ) from None
-        ai.configure(paths, value)
+
+    @app.put(PREFIX + "/assistant")
+    async def configure(request: Request):
+        ai.configure(paths, await read_assistant_setup(request))
         return ai.public(paths)
 
     @app.get(PREFIX + "/models")
@@ -123,7 +143,7 @@ def install(app, service, get_job, original, lock):
         return [i["id"] for i in ai.request(a, "models").get("data", [])]
 
     @app.post(PREFIX + "/models/test")
-    def test_connection(value: ai.Setup):
+    def test_connection(value: ai.Setup = Depends(read_assistant_setup)):
         candidate = ai.connection(paths, value)
         config = value.config
         if config.mode == "offline":

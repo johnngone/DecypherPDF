@@ -439,6 +439,96 @@ def test_assistant_scope_and_local_commands():
     )
 
 
+def test_direct_hosted_assistant_requires_cloud_mode(studio, monkeypatch):
+    from folderocr import assistant
+
+    client, _ = studio
+    calls = []
+
+    def provider(_candidate, route, payload=None):
+        calls.append(route)
+        return {"data": [{"id": "test-model"}]} if route == "models" else {}
+
+    monkeypatch.setattr(assistant, "request", provider)
+    setup = "/api/v1/assistant"
+    test = "/api/v1/models/test"
+    config = {
+        "model": "test-model", "mode": "local", "url": "http://ollama:11434/v1",
+        "allow_http": True,
+    }
+    assert client.put(setup, json={"config": config}).status_code == 200
+    assert client.post(test, json={"config": config}).status_code == 200
+    calls.clear()
+
+    for host in ("api.deepseek.com", "api.openai.com", "OpenRouter.AI.", "ollama.com"):
+        config["url"] = f"https://{host}/v1"
+        payload = {"config": config, "key": "synthetic-key-never-returned"}
+        for response in (client.put(setup, json=payload), client.post(test, json=payload)):
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"] == assistant.HOSTED_MODE_MESSAGE
+            assert payload["key"] not in response.text
+    assert not calls
+
+    config["mode"] = "cloud"
+    assert client.put(setup, json={"config": config}).status_code == 200
+    assert client.post(test, json={"config": config}).status_code == 200
+    assert calls == ["models", "chat/completions"]
+
+
+def test_assistant_enable_switch_and_http_opt_in(studio, monkeypatch):
+    from folderocr import assistant
+
+    client, _ = studio
+    calls = []
+
+    def provider(candidate, route, payload=None):
+        calls.append((candidate["config"]["mode"], route))
+        return {"data": [{"id": "test-model"}]} if route == "models" else {}
+
+    monkeypatch.setattr(assistant, "request", provider)
+    setup = "/api/v1/assistant"
+    test = "/api/v1/models/test"
+    config = {"url": "http://ollama:11434/v1", "model": "test-model"}
+    payload = {"enabled": True, "config": config}
+    for response in (client.put(setup, json=payload), client.post(test, json=payload)):
+        assert response.status_code == 422
+        assert "Allow insecure HTTP" in response.json()["detail"]
+    assert not calls
+
+    config["allow_http"] = True
+    assert client.put(setup, json=payload).json()["config"]["mode"] == "local"
+    assert client.post(test, json=payload).status_code == 200
+    assert calls == [("local", "models"), ("local", "chat/completions")]
+
+    payload["enabled"] = False
+    saved = client.put(setup, json=payload).json()["config"]
+    assert saved["mode"] == "offline" and saved["url"] == config["url"]
+    assert saved["allow_http"] is True
+
+    payload["enabled"] = True
+    config["url"] = "http://api.deepseek.com"
+    assert client.put(setup, json=payload).status_code == 422
+    config["url"] = "https://api.deepseek.com"
+    assert client.put(setup, json=payload).json()["config"]["mode"] == "cloud"
+
+    # A LAN address can be a hosted-provider relay with cloud policies enabled.
+    config.update(url="https://relay.local/v1", mode="cloud")
+    assert client.put(setup, json={"config": config}).status_code == 200
+    payload["enabled"] = False
+    assert client.put(setup, json=payload).json()["config"]["mode"] == "offline"
+    payload["enabled"] = True
+    assert client.put(setup, json=payload).json()["config"]["mode"] == "cloud"
+
+
+def test_legacy_local_http_config_is_preserved(paths):
+    from folderocr.assistant import Assistant, load
+
+    file = paths.data / "assistant.secret"
+    config = dict(mode="local", url="http://ollama:11434/v1", model="test-model")
+    file.write_text(json.dumps({"config": config}), encoding="utf-8")
+    assert Assistant.model_validate(load(paths)["config"]).allow_http
+
+
 def test_smart_text_image():
     from folderocr.smart import candidate
     from folderocr.config import Profile

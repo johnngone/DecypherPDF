@@ -77,6 +77,38 @@ input[type="checkbox"] {
   height: 16px;
   vertical-align: middle;
 }
+.aiSwitch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+.aiSwitch input[type="checkbox"] {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  box-sizing: border-box;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  margin: 0;
+  border: 1px solid #86778a;
+  border-radius: 12px;
+  background: #86778a;
+  cursor: pointer;
+}
+.aiSwitch input::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.aiSwitch input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  justify-items: end;
+}
 :focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 1px;

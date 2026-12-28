@@ -1,3 +1,9 @@
+# DecypherPDF 0.5.0
+
+- Simplify Assistant settings with an Enable AI switch and the existing provider presets. Pausing AI preserves the saved connection and key.
+- Require an explicit opt-in for new local HTTP connections. Keep existing local HTTP setups working and enforce cloud policies for hosted providers.
+- Mask saved API keys in Settings, close Settings on backdrop clicks, and center the empty History panel.
+
 # DecypherPDF 0.4.0
 
 - Publish the container at `ghcr.io/johnngone/decypherpdf`.

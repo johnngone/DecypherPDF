@@ -276,25 +276,20 @@ async function settings(tab = 0) {
         "number",
       ) +
       "<p>Applies to new scans and automatic folder jobs.</p>",
-    select(
-      "provider",
-      "Mode",
-      { offline: "Offline", local: "Local", cloud: "Cloud" },
-      a.mode,
-    ) +
+    '<label class="aiSwitch"><input type="checkbox" id="aiEnabled" role="switch"' +
+      (a.mode !== "offline" ? " checked" : "") +
+      "> Enable AI</label>" +
       '<div id="providerOptions"><div class="row wrap">' +
-      ["Ollama", "OpenAI", "DeepSeek", "OpenRouter"]
+      ["Ollama (local)", "OpenAI", "DeepSeek", "OpenRouter"]
         .map((v, i) => btn(v, "preset(" + i + ")", "soft"))
         .join("") +
       "</div>" +
       field("endpoint", "API base URL", a.url) +
+      check("allowHttp", "Allow insecure HTTP on trusted local servers", a.allow_http) +
       field("model", "Model", a.model) +
-      field(
-        "key",
-        assistant.has_key ? "API key · saved, leave empty to keep" : "API key",
-        "",
-        "password",
-      ) +
+      '<label>API key<input id="key" type="password" autocomplete="off"' +
+      (assistant.has_key ? ' placeholder="********"' : "") +
+      "></label>" +
       check("removeKey", "Forget saved key", false) +
       check(
         "automatic",
@@ -306,7 +301,7 @@ async function settings(tab = 0) {
         "Allow selected image crops in cloud requests",
         a.images,
       ) +
-      '<p>Cloud mode sends selected OCR excerpts to the configured provider. Keys are stored on the server. Changing the endpoint clears the saved key.</p><div class="row">' +
+      '<p>Hosted providers receive selected OCR excerpts. Changing the endpoint clears the saved key.</p><div class="row">' +
       field("rateIn", "USD / 1M input", a.input_rate, "number") +
       field("rateOut", "USD / 1M output", a.output_rate, "number") +
       '</div><div class="row">' +
@@ -350,7 +345,7 @@ async function settings(tab = 0) {
         "number",
       ) +
       field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
-    "<b>DecypherPDF · 0.4.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
+    "<b>DecypherPDF · 0.5.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
       field("pass", "Set or change application password", "", "password") +
       (assistant.password
         ? check("removePass", "Remove password", false) +
@@ -373,9 +368,9 @@ async function settings(tab = 0) {
     true,
   );
   if (tab === 2) {
-    $("provider").onchange = () =>
-      vis("providerOptions", $("provider").value !== "offline");
-    $("provider").onchange();
+    $("aiEnabled").onchange = () =>
+      vis("providerOptions", $("aiEnabled").checked);
+    $("aiEnabled").onchange();
   }
 }
 async function importConfig() {
@@ -399,26 +394,35 @@ function preset(i) {
     "deepseek-flash",
     "openai/gpt-4.1-mini",
   ][i];
-  $("provider").value = i ? "cloud" : "local";
   $("rateIn").value = [0, 0.1, 0.3, 0.1][i];
   $("rateOut").value = [0, 0.5, 1.2, 0.5][i];
 }
-async function testAI() {
-  $("models").textContent = "Testing connection…";
+function assistantSetup() {
   const payload = {
+    enabled: $("aiEnabled").checked,
     config: {
       ...assistant.config,
-      mode: $("provider").value,
       url: $("endpoint").value.trim(),
+      allow_http: $("allowHttp").checked,
       model: $("model").value.trim(),
+      automatic: $("automatic").checked,
+      images: $("images").checked,
+      input_rate: Number($("rateIn").value),
+      output_rate: Number($("rateOut").value),
+      per_job: Number($("cap").value),
+      monthly: Number($("month").value),
     },
   };
   const key = $("key").value.trim();
   if (key || $("removeKey").checked)
     payload.key = $("removeKey").checked ? "" : key;
+  return payload;
+}
+async function testAI() {
+  $("models").textContent = "Testing connection…";
   let result;
   try {
-    result = await api("/api/v1/models/test", payload);
+    result = await api("/api/v1/models/test", assistantSetup());
   } catch (error) {
     $("models").textContent = error.message;
     return;
@@ -494,23 +498,11 @@ async function saveSettings(t) {
     profile.files.originals.compression_level = num("quality");
     config.stable_seconds = num("settle");
   }
-  if (t === 2 || t === 5) {
+  if (t === 2) {
+    await api("/api/v1/assistant", assistantSetup(), "PUT");
+  } else if (t === 5) {
     let payload = { config: assistant.config };
-    if (t === 2) {
-      Object.assign(payload.config, {
-        mode: val("provider"),
-        url: val("endpoint"),
-        model: val("model"),
-        automatic: checked("automatic"),
-        images: checked("images"),
-        input_rate: num("rateIn"),
-        output_rate: num("rateOut"),
-        per_job: num("cap"),
-        monthly: num("month"),
-      });
-      if (checked("removeKey") || val("key"))
-        payload.key = checked("removeKey") ? "" : val("key");
-    } else if (val("pass") || $("removePass")?.checked)
+    if (val("pass") || $("removePass")?.checked)
       payload.password = $("removePass")?.checked ? "" : val("pass");
     await api("/api/v1/assistant", payload, "PUT");
   } else {
