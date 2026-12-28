@@ -138,14 +138,15 @@ async function api(url, data, method) {
           }
         : {}),
   });
-  if (r.status === 401) {
+  return apiResult(r.status, await r.json().catch(() => null));
+}
+function apiResult(status, result) {
+  if (status === 401) {
     location.href = "/login";
     throw Error("Sign in required");
   }
-  const x = await r
-    .json()
-    .catch(() => ({ detail: "The request failed. Check the job log." }));
-  if (!r.ok)
+  const x = result ?? { detail: "The request failed. Check the job log." };
+  if (status < 200 || status >= 300)
     throw Error(
       typeof x.detail === "string"
         ? x.detail
@@ -559,6 +560,7 @@ function policy() {
 const accepted = (files) =>
   Array.from(files).filter((f) => /\.(pdf|png|tiff?|jpe?g)$/i.test(f.name));
 function choose(list) {
+  if (!$("uploadProgress").hidden) return;
   order = accepted(list);
   if (!order.length) return toast("Choose a PDF, JPEG, PNG or TIFF.");
   if (order.length !== list.length)
@@ -656,7 +658,31 @@ function bindOrderGrips() {
     };
   }
 }
+function uploadRequest(url, data, progress, label, percent) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.upload.onprogress = ({ lengthComputable, loaded, total }) => {
+      if (!lengthComputable || total <= 0) return;
+      // Keep 100% for the end of transmission, even with rounding.
+      progress.value = Math.floor((loaded / total) * 100);
+      percent.textContent = progress.value + "%";
+    };
+    request.upload.onload = () => {
+      progress.value = 100;
+      percent.textContent = "100%";
+      label.textContent = "Upload sent. Waiting for the queue…";
+    };
+    request.onload = () => resolve([request.status, request.response]);
+    request.onerror = () => reject(Error("Upload failed. Check your connection and try again."));
+    request.onabort = () => reject(Error("Upload cancelled."));
+    request.open("POST", url);
+    request.responseType = "json";
+    request.send(data);
+  });
+}
 async function upload(group) {
+  const status = $("uploadProgress");
+  if (!status.hidden) return;
   let fd = new FormData();
   for (let file of order) fd.append("files", file);
   if (group) fd.append("name", $("combineName").value);
@@ -670,10 +696,30 @@ async function upload(group) {
     }),
   );
   modal.close();
+  const progress = $("uploadBar"),
+    label = $("uploadStatus"),
+    percent = $("uploadPercent");
+  progress.removeAttribute("value");
+  percent.textContent = "";
+  label.textContent = "Uploading…";
+  status.hidden = false;
+  $("drop").disabled = true;
+  let data;
+  try {
+    const result = await uploadRequest(
+      group ? "/api/v1/combine" : "/api/upload",
+      fd,
+      progress,
+      label,
+      percent,
+    );
+    data = apiResult(...result);
+  } finally {
+    status.hidden = true;
+    $("drop").disabled = false;
+    $("files").value = "";
+  }
   document.body.classList.remove("uploading");
-  toast("Uploading…", 0);
-  const data = await api(group ? "/api/v1/combine" : "/api/upload", fd);
-  $("files").value = "";
   filter = "All";
   $("search").value = "";
   toast(

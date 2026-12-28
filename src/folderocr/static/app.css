@@ -460,6 +460,13 @@ progress {
   width: min(290px, 100%);
   margin-top: 6px;
 }
+#uploadProgress {
+  margin-top: 12px;
+  font-size: 0.875rem;
+}
+#uploadProgress progress {
+  width: 100%;
+}
 #bulk {
   flex-wrap: wrap;
   background: var(--pale);

@@ -1,12 +1,15 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DecypherPDF</title>
-{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css"><script defer src="/static/app.js?v=verified-layout-2"></script></head><body>
+{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css?v=upload-progress-1"><script defer src="/static/app.js?v=upload-progress-1"></script></head><body>
 {% include 'header.html' %}
 <main class="home">
 <aside id="left">
 <h2>New scan<button class="mobile quiet" onclick="document.body.classList.remove('uploading')">Close</button></h2>
 <input hidden type="file" id="files" multiple accept=".pdf,.jpg,.jpeg,.png,.tiff,.tif">
 <button id="drop" onclick="files.click()"><i data-icon="upload"></i><strong>Drop files here</strong><small>PDF, JPG, PNG or TIFF</small><span>Browse files</span></button>
-<div id="loading" hidden></div>
+<div id="uploadProgress" hidden>
+<div class="row"><span class="flex" id="uploadStatus" role="status"></span><span id="uploadPercent" aria-hidden="true"></span></div>
+<progress id="uploadBar" max="100" aria-label="Upload progress"></progress>
+</div>
 <h3>Processing</h3>
 <label>Compression<select id="compression"><option value="custom">Smart lossy</option><option value="lossless">Lossless</option></select></label>
 <label>Color<select id="color"><option value="auto">Automatic</option><option value="preserve">Preserve color</option><option value="mono">Monochrome</option></select></label>
