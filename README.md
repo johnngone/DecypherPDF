@@ -8,6 +8,8 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
+The published image is `ghcr.io/johnngone/decypherpdf:0.4.0`. The [v0.4.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.4.0) includes Compose and the `decypherpdf.xml` Unraid template. For an existing Unraid install, update the Repository field and keep the current folder mappings.
+
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
 1. Choose four separate writable folders. The Compose defaults use `folders/input`, `folders/output`, `folders/originals` and `folders/data`. On Linux, create them under the account chosen for PUID and PGID and adjust those values in `compose.yaml` to match.

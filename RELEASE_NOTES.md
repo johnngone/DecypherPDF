@@ -1,3 +1,9 @@
+# DecypherPDF 0.4.0
+
+- Publish the container at `ghcr.io/johnngone/decypherpdf`.
+- Use `decypherpdf` for the CLI, Compose service, and Unraid template.
+- Existing Unraid installs can upgrade by setting Repository to `ghcr.io/johnngone/decypherpdf:0.4.0` and keeping their folder mappings. Older image tags remain available under `decypher-pdf`.
+
 # DecypherPDF 0.3.1
 
 - Compare matching front and back cover scans locally and propose a draft removal.

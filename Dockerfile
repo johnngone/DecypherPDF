@@ -31,7 +31,7 @@ FROM application AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libopenjp2-tools && rm -rf /var/lib/apt/lists/*
 COPY --link --from=gpu /opt/gpu /opt/gpu
 COPY --link --from=models /opt/models /opt/models
-ARG VERSION=0.3.1
+ARG VERSION=0.4.0
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="DecypherPDF" \
       org.opencontainers.image.source="https://github.com/johnngone/DecypherPDF" \
@@ -46,4 +46,4 @@ EXPOSE 8080
 VOLUME ["/input", "/output", "/originals", "/data"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s CMD ["/opt/cpu/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=8)"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint"]
-CMD ["decypher-pdf", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["decypherpdf", "--host", "0.0.0.0", "--port", "8080"]

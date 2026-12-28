@@ -46,7 +46,7 @@ def create_app(paths: Paths | None = None, background=True):
         yield
         service.stop()
 
-    app = FastAPI(title="DecypherPDF", version="0.3.1", lifespan=lifespan)
+    app = FastAPI(title="DecypherPDF", version="0.4.0", lifespan=lifespan)
     app.state.service = service
     app.mount("/static", StaticFiles(directory=PACKAGE / "static"), name="static")
     templates = Jinja2Templates(directory=PACKAGE / "templates")
@@ -519,7 +519,7 @@ def create_app(paths: Paths | None = None, background=True):
         return JSONResponse(
             service.db.export_config(),
             headers={
-                "Content-Disposition": 'attachment; filename="decypher-pdf-config.json"'
+                "Content-Disposition": 'attachment; filename="decypherpdf-config.json"'
             },
         )
 
