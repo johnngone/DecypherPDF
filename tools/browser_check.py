@@ -75,7 +75,13 @@ def main():
                     "response",
                     lambda r: errors.append(str(r.status) + " " + r.url)
                     if r.status >= 400
-                    and not (r.status == 409 and r.request.resource_type == "image")
+                    and not (
+                        r.status == 409
+                        and (
+                            r.request.resource_type == "image"
+                            or (r.request.method == "GET" and "/lines?rev=" in r.url)
+                        )
+                    )
                     else None,
                 )
                 page.screenshot(path=str(root / (mode + "-home.png")))
@@ -134,6 +140,26 @@ def main():
                 page.keyboard.press("Escape")
                 page.get_by_text("OCR only", exact=True).click()
                 page.wait_for_selector("#outPages svg")
+                if mode == "desktop":
+                    # Hold one overlay read until an edit has advanced the revision.
+                    first_page = page.input_value("#number")
+                    revision = page.evaluate("doc.rev")
+                    stale_url = f"**/pages/{first_page}/lines?rev={revision}"
+                    suffix = stale_url.removeprefix("**")
+                    delayed = []
+                    page.route(stale_url, lambda route: delayed.append(route), times=1)
+                    with page.expect_request(lambda r: r.url.endswith(suffix)):
+                        page.get_by_text("Overlay", exact=True).click()
+                    page.get_by_text("↻ Rotate", exact=True).click()
+                    page.wait_for_function("!writing")
+                    assert len(delayed) == 1
+                    with page.expect_response(
+                        lambda r: r.url.endswith(suffix) and r.status == 409
+                    ):
+                        delayed[0].continue_()
+                    page.locator(f'#outPages [data-n="{first_page}"] svg').wait_for()
+                    page.click("#undo")
+                    page.wait_for_function("!writing")
                 page.get_by_text("Overlay", exact=True).click()
                 page.wait_for_selector("#outPages img")
                 page.get_by_text("+", exact=True).click()

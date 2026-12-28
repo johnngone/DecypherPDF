@@ -16,6 +16,8 @@ let doc,
   requesting = false,
   follow = false;
 let rawMode = "source";
+const deferredSheets = new Set();
+let sheetLoad = 0;
 function toggleRaw() {
   rawMode =
     rawMode === "source"
@@ -296,8 +298,9 @@ function sharpen(image) {
   );
 }
 async function loadSheet(el) {
-  if (el.dataset.loaded) return;
-  el.dataset.loaded = 1;
+  if (!el.isConnected || el.dataset.loaded) return;
+  const load = String(++sheetLoad);
+  el.dataset.loaded = load;
   let n = +el.dataset.n,
     src = el.parentNode === scrolls[0],
     r = doc.pages[n - 1],
@@ -329,11 +332,27 @@ async function loadSheet(el) {
     el.append(im);
   }
   if (!src && m !== "PDF") {
-    let lines = await api(base + "/pages/" + n + "/lines?rev=" + doc.rev);
-    if (!el.isConnected || !el.dataset.loaded || mode !== m) return;
+    const revision = doc.rev;
+    const response = await fetch(base + "/pages/" + n + "/lines?rev=" + revision);
+    const result = await response.json().catch(() => null);
+    if (!el.isConnected || el.dataset.loaded !== load || mode !== m) return;
+    if (doc.rev !== revision || (response.status === 409 && writing)) {
+      // A draft edit can overtake a passive overlay read. Reload the sheet
+      // after the edit settles and use the new revision for its geometry.
+      if (writing) deferredSheets.add(el);
+      else reloadSheet(el);
+      return;
+    }
+    const lines = apiResult(response.status, result);
     el.insertAdjacentHTML("beforeend", textSVG(lines, ...r.size));
   }
   if (!src || rawMode === "source") marks(el);
+}
+function reloadSheet(el) {
+  if (!el.isConnected || !el.dataset.loaded) return;
+  el.replaceChildren();
+  delete el.dataset.loaded;
+  loadSheet(el);
 }
 function paint(a) {
   clearOCRSelection();
@@ -969,6 +988,8 @@ async function edit(op, confirmed = false, fromChat = false) {
     );
   } finally {
     writing = false;
+    for (const sheet of deferredSheets) reloadSheet(sheet);
+    deferredSheets.clear();
     updateToolbar();
   }
 }
