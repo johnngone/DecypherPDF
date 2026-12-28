@@ -86,7 +86,7 @@ function toast(t, ms = 4500) {
   el.hidden = false;
   if (ms) timer = setTimeout(() => (el.hidden = true), ms);
 }
-function show(title, html) {
+function show(title, html, dismissOnBackdrop = false) {
   document.body.append($("toast"));
   modal.innerHTML =
     '<div class="modalHead row"><h2 class="flex">' +
@@ -96,6 +96,28 @@ function show(title, html) {
     '</div><div class="modalBody">' +
     html +
     "</div>";
+  function outside(event) {
+    const { left, right, top, bottom } = modal.getBoundingClientRect();
+    return (
+      event.target === modal &&
+      (event.clientX < left ||
+        event.clientX >= right ||
+        event.clientY < top ||
+        event.clientY >= bottom)
+    );
+  }
+  let startedOutside = false;
+  modal.onpointerdown = dismissOnBackdrop
+    ? (event) => {
+        startedOutside = event.button === 0 && outside(event);
+      }
+    : null;
+  modal.onclick = dismissOnBackdrop
+    ? (event) => {
+        if (startedOutside && outside(event)) modal.close();
+        startedOutside = false;
+      }
+    : null;
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
@@ -348,6 +370,7 @@ async function settings(tab = 0) {
       content[tab] +
       "<hr>" +
       btn("Save changes", "saveSettings(" + tab + ")", "primary"),
+    true,
   );
   if (tab === 2) {
     $("provider").onchange = () =>
