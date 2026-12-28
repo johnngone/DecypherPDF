@@ -440,8 +440,14 @@ footer {
   background: #f9fbfc;
 }
 .empty {
+  box-sizing: border-box;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   text-align: center;
-  padding: 13vh 10px 30px;
+  padding: 24px 10px;
 }
 .empty svg {
   width: 56px;
@@ -451,6 +457,9 @@ footer {
 }
 .empty h2 {
   margin-top: 15px;
+}
+.empty p {
+  margin-bottom: 0;
 }
 dialog {
   width: min(580px, 96vw);
