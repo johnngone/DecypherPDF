@@ -544,6 +544,37 @@ def test_assistant_scope_and_budget(paths, studio, monkeypatch):
     )
 
 
+def test_chat_cover_proposal_and_yes(paths, studio, monkeypatch):
+    from folderocr import assistant
+
+    client, _ = studio
+    job, url = ingest(paths, studio)
+    original = sha256(Path(job["outputs"]["pdf"]))
+    calls = []
+
+    def complete(*args, allowed, **kwargs):
+        calls.append(allowed)
+        assert "remove" in allowed and not (allowed & assistant.FILE_ACTIONS)
+        return dict(role="assistant", content="Remove duplicate cover on page 2.",
+                    operation={"action": "remove", "page": 2})
+
+    monkeypatch.setattr(assistant, "complete", complete)
+    body = dict(page=1, rev=0, message="Compare both covers and pick the better one to serve as the 1st page.")
+    response = client.post(url + "/chat", json=body)
+    assert response.status_code == 200, response.text
+    proposal = response.json()
+    assert len(proposal["pages"]) == 2
+    response = client.post(url + "/chat", json={**body, "rev": proposal["rev"], "message": "Yes"})
+    assert response.status_code == 200, response.text
+    draft = response.json()
+    assert len(draft["pages"]) == 1 and draft["messages"][-2]["role"] == "user"
+    assert sha256(Path(job["outputs"]["pdf"])) == original
+    assert len(calls) == 1
+    response = client.post(url + "/chat", json={**body, "rev": draft["rev"], "message": "Yes"})
+    assert response.status_code == 200
+    assert len(response.json()["pages"]) == 1 and len(calls) == 1
+
+
 def test_stitch_matches_only_shared_edge():
     from folderocr.editions import stitch
     import numpy as np

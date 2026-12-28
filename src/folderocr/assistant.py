@@ -198,6 +198,7 @@ class Action(StrictModel):
 
 SYSTEM = """You are DecypherPDF's assistant for reviewing and editing scanned manuals.
 For a clear editing command, call the document tool with the requested operation and arguments. A prose instruction to the user does not edit the draft. If a required detail is missing, ask one specific question. For questions about the document, answer from the supplied evidence or use search/inspect. After receiving tool evidence, complete the original request. Say when a proposed edit still needs review. Only the app can confirm an applied edit or publication.
+For a request to choose a cover and place it first, inspect the candidate pages and return the proposed move or duplicate-cover removal through the document tool. The app presents that proposal for approval. If neither action is needed, say so. Describe OCR and layout evidence as such. Assess visual scan quality only when the candidate images are available.
 
 Use PDF page numbers, starting at 1. The viewed page is the default for "this page". An explicitly named PDF page takes precedence. end is inclusive and to is the final page position. Examples:
 - "Turn page 174 upside down" uses action rotate, page 174, angle 180.
@@ -220,7 +221,34 @@ READ_ACTIONS = {"search", "inspect"}
 FILE_ACTIONS = {"rename", "move_file", "trash", "clear_logs", "clear_previews"}
 
 
+def is_approval(message):
+    return bool(re.fullmatch(
+        r"\s*(?:yes|yes,? please|go ahead|apply it|do it)[.!]?\s*", message, re.I
+    ))
+
+
+def approved_page_change(previous, revision):
+    """Accept only the current structured proposal."""
+    op = previous.get("operation") or {}
+    if (
+        previous.get("role") == "assistant"
+        and not previous.get("applied")
+        and previous.get("revision") == revision
+        and op.get("action") in {"remove", "move"}
+        and op.get("end", op.get("page")) == op.get("page")
+    ):
+        return op
+    return None
+
+
 def allowed_actions(question):
+    if (
+        re.search(r"\b(?:pick|choose|select)\b", question, re.I)
+        and re.search(r"\b(?:cover|first page|1st page)\b", question, re.I)
+        and re.search(r"\b(?:serve as|use as|make|keep|put)\b", question, re.I)
+        and not re.match(r"^\s*(?:how|why|what|which|where|is there)\b", question, re.I)
+    ):
+        return READ_ACTIONS | {"move", "remove"}
     actions = set(TOOL["function"]["parameters"]["properties"]["action"]["enum"])
     if not re.search(
         r"\b(?:rotate|turn|move|swap|reorder|remove|delete|duplicate|add|insert|edit|fix|correct|"
@@ -251,6 +279,9 @@ def tool_spec(allowed):
 def simple_edit(question, viewed_page):
     """Handle exact one-step commands without a provider round trip."""
     q = re.sub(r"^please\s+", "", question.strip().lower()).rstrip(".!")
+    remove = re.fullmatch(r"(?:remove|delete)\s+(?:pdf\s+)?page\s+(\d+)", q)
+    if remove:
+        return {"action": "remove", "page": int(remove[1])}
     turn = re.fullmatch(
         r"(?:rotate|turn)\s+(?:pdf\s+)?(?:page\s+(\d+)|(?:this|the current) page)"
         r"\s+(?:by\s+)?(?:([-+]?(?:90|180|270))\s*(?:degrees?|°)?(?:\s+(clockwise|counterclockwise))?|upside down)",

@@ -451,6 +451,23 @@ def install(app, service, get_job, original, lock):
             row = row_at(s, n)
             v = ed.current(s)
             question = str(body["message"])[:5000]
+            previous = s["messages"][-1] if s["messages"] else {}
+            if ai.is_approval(question):
+                approved = ai.approved_page_change(previous, s["rev"])
+                content = "There’s no current edit proposal. Give me the page number and the change you want."
+                if previous.get("operation") and previous.get("revision") == s["rev"] and not previous.get("applied"):
+                    content = "Use Review change above to approve this operation."
+                if approved:
+                    op = ai.Action.model_validate(approved).model_dump(exclude_none=True)
+                    ed.edit(paths, root, s, job, op)
+                    previous["applied"] = True
+                    content = "Applied the page change to the draft. Undo is available."
+                s["messages"].extend([
+                    dict(role="user", content=question, page=n),
+                    dict(role="assistant", content=content),
+                ])
+                ed.save(root, s, db)
+                return ed.describe(s)
             context = ed.describe(s)
             history = [
                 dict(role=m["role"], content=m["content"]) for m in s["messages"][-6:]

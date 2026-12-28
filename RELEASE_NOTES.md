@@ -1,3 +1,9 @@
+# DecypherPDF 0.3.0
+
+- Let document chat propose a page move or removal when asked to select and position a cover.
+- Apply a current single-page proposal to the draft when the user confirms it in chat. Publishing remains a separate step.
+- Show a reviewable draft action for explicit page deletion commands.
+
 # DecypherPDF 0.2.0
 
 - Improve OCR on rotated scans and flag incomplete or reversed lines in the exported PDF.
