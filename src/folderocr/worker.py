@@ -660,6 +660,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 work,
                 resources,
                 retry_rotated,
+                members=job.get("bundle") or (),
             )
             if processor:
                 processor.close()
@@ -701,6 +702,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 warnings.append("Original table of contents could not be read")
             outline = source_outline
             if analysis:
+                from .layout import bookmark_crops
                 from .navigation import assist
                 from .smart import bundle_navigation, reading_records
 
@@ -714,6 +716,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                     suggestions = assist(
                         paths, db, job, list(reading_records(records, features)),
                         features, local, check_work,
+                        image_for=lambda targets: bookmark_crops(doc, targets),
                     )
                     if suggestions:
                         analysis["bookmark_review"] = suggestions

@@ -8,7 +8,7 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
-The [v0.5.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.5.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.5.0`.
+The [v0.6.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.6.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.6.0`.
 
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
@@ -39,7 +39,7 @@ The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVI
 2. Open **Docker → Add Container**, select **decypherpdf**, and set a free host port for container port `8080`.
 3. Set all four folder mappings shown above and click **Apply**.
 
-To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.5.0`. Keep the existing port and folder mappings.
+To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.6.0`. Keep the existing port and folder mappings.
 
 ## Scan and review
 

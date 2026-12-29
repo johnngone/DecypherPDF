@@ -57,6 +57,27 @@ def contact_sheet(open_page, numbers, small=False):
     return data.getvalue()
 
 
+def bookmark_crops(doc, targets):
+    """Show the visible destination heading and printed footer for each candidate."""
+    width, height = 600, 260
+    sheet = Image.new("RGB", (width, height * len(targets)), "#eeebef")
+    draw = ImageDraw.Draw(sheet)
+    for i, (number, y) in enumerate(sorted(targets.items())):
+        page = doc[number - 1]
+        box = page.rect
+        y = min(1, max(0, y))
+        draw.text((8, i * height + 6), f"PDF page {number}", fill="#301630", font_size=16)
+        for at, start, end in [(28, max(0, y - 0.07), min(1, y + 0.09)), (185, 0.89, 1)]:
+            clip = fitz.Rect(box.x0, box.y0 + start * box.height, box.x1, box.y0 + end * box.height)
+            scale = min((width - 16) / clip.width, (150 if at == 28 else 69) / clip.height)
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
+            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            sheet.paste(image, ((width - pix.width) // 2, i * height + at))
+    data = io.BytesIO()
+    sheet.save(data, "PNG")
+    return data.getvalue()
+
+
 def evidence(pages, headings_limit=2):
     """Compact page map with physical geometry, folios and positional OCR evidence."""
     result = []

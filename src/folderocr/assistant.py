@@ -397,6 +397,7 @@ def complete(
     continuation=(),
     review=False,
     navigation=False,
+    destination_choices=False,
 ):
     a = load(paths)
     config = Assistant.model_validate(a["config"])
@@ -450,6 +451,12 @@ def complete(
             payload["temperature"] = 0.15
         if navigation:
             payload["response_format"] = {"type": "json_object"}
+    if destination_choices and (
+        config.mode == "local"
+        and config.model.lower().startswith(("qwen3.5", "qwen3-vl"))
+    ):
+        payload["reasoning_effort"] = "none"
+        payload["response_format"] = {"type": "json_object"}
     estimate = (
         (approx * config.input_rate + limit * config.output_rate) / 1e6
         if config.mode == "cloud"

@@ -782,7 +782,7 @@ def candidate(pdf, obj, scan, rule, profile, scale):
         ) + (" · 300 dpi" if scale < 0.999 else " · native")
 
 
-def process(draft, output, records, profile, update, check, work, resources, retry_rotated=None):
+def process(draft, output, records, profile, update, check, work, resources, retry_rotated=None, members=()):
     from .files import atomic_json
     from .resources import require_memory
 
@@ -798,7 +798,12 @@ def process(draft, output, records, profile, update, check, work, resources, ret
         if retry_rotated:
             retry_rotated(features)
         recognize_bleed_through(doc, records, features)
-        issues, toc = audit(list(reading_records(records, features)), features, doc.get_toc())
+        existing = doc.get_toc()
+        if existing and members:
+            authored, _ = bundle_navigation(existing, [], members, records, features)
+            if len(authored) < len(existing):
+                existing = []
+        issues, toc = audit(list(reading_records(records, features)), features, existing)
         issues.extend(plate_findings(doc, features, check))
     if profile.image_mode == "custom":
         trial = profile.model_copy(update={"output_dpi": 300})

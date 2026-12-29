@@ -1,3 +1,10 @@
+# DecypherPDF 0.6.0
+
+- Build nested bookmarks from printed contents, procedure indexes, and job-numbered inspection sheets. Verify physical page destinations before linking.
+- Give the configured assistant a shortlist of destinations for ambiguous indexed entries.
+- Retry sparse OCR on higher-resolution crops to recover isolated headings in scanned manuals.
+- Show upload progress and keep the OCR overlay in sync with edits.
+
 # DecypherPDF 0.5.0
 
 - Simplify Assistant settings with an Enable AI switch and the existing provider presets. Pausing AI preserves the saved connection and key.

@@ -60,6 +60,7 @@ class PageProcessor:
         import pymupdf as fitz
 
         from .pdf import affine, native_lines, raster_for_ocr, rotation_transform
+        from .sparse_ocr import retry_sparse_page
 
         timer = time.perf_counter()
         profile, page = self.profile, self.doc[number - 1]
@@ -115,6 +116,14 @@ class PageProcessor:
                 initialization = time.perf_counter() - begin
             begin = time.perf_counter()
             ocr_lines = self.engine.recognize(image)
+            if not existing and not ocr_lines:
+                page.set_rotation(turn)
+                try:
+                    ocr_lines, inverse = retry_sparse_page(
+                        page, image, inverse, profile, self.resources, self.engine
+                    )
+                finally:
+                    page.set_rotation(0)
             ocr_seconds = time.perf_counter() - begin
             metadata = self.engine.metadata
             for line in ocr_lines:
