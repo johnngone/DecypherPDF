@@ -1,3 +1,11 @@
+# DecypherPDF 0.7.1
+
+- Unify automatic bookmark review for OpenAI Sol, local Qwen, DeepSeek, and other OpenAI-compatible providers through the same document-tool agent, shared plan verification, and skip decision.
+- Keep the offline deterministic fallback intact and skip model review when a locally verified outline passes the strict completeness gate.
+- Batch up to three independent read-only inspection calls per turn and allow parallel page/image inspection when the provider supports it.
+- Preserve vision-enabled page overview and region inspection, wrapped heading verification, and model-selected skip decisions for scans without reliable navigation structure.
+- Extend bookmark routing, agent batching, wrapped heading, offline fallback, and provider integration tests.
+
 # DecypherPDF 0.7.0
 
 - Recover bookmark hierarchies from printed contents, drawing and sheet groups, numbered headings, and piece-list continuations before asking a provider for help.

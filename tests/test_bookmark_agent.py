@@ -216,6 +216,275 @@ def test_sol_respects_assistant_budget(paths, db, monkeypatch):
     assert result["message"] == "Assistant budget reached"
 
 
+def test_chat_provider_uses_shared_agent_skip_decision(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    calls = []
+
+    def mock_request(saved, route, payload):
+        assert route == "chat/completions"
+        calls.append(payload)
+        assert payload["model"] == "qwen3.5:9b"
+        assert payload["tools"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-skip"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        [],
+    )
+    assert len(calls) == 1
+    assert result["status"] == "skipped"
+    assert result["reason"] == "model_skipped"
+    assert result["outline"] == []
+
+
+def test_offline_fallback_skips_weak_scan_and_leaves_note(paths, monkeypatch):
+    records = [
+        page("Circuit Manual"),
+        page("Explanation of Control Operation"),
+        page("REDUCES AMPERE TURNS"),
+        page("FIGURE 14. INVERTER POWER SUPPLY FOR CURRENT LIMIT CONTROL"),
+        page("RUN CAM CONT"),
+    ]
+    features = [
+        {"kind": kind}
+        for kind in ("cover", "text", "drawing / mixed", "drawing / mixed", "drawing / mixed")
+    ]
+    monkeypatch.setattr(
+        assistant,
+        "load",
+        lambda _: {"config": {"mode": "offline", "automatic": True}},
+    )
+    result = navigation.assist(paths, None, {"id": "offline-skip"}, records, features, [])
+    assert result["status"] == "skipped"
+    assert result["reason"] == "insufficient_structure"
+    assert result["outline"] == []
+    work = paths.work / "offline-skip"
+    work.mkdir(parents=True, exist_ok=True)
+    assistant.investigate(
+        paths, None, {"id": "offline-skip"}, records, {"bookmark_review": result}
+    )
+    note = json.loads((work / "investigation.json").read_text(encoding="utf-8"))
+    assert note["content"].startswith("Automatic bookmarks skipped.")
+
+
+def test_wrapped_heading_with_interleaved_form_number_matches_observation():
+    from folderocr import bookmark_agent
+
+    assert bookmark_agent.matches_observation(
+        "Detail Explanation of Control Operation for Diagram 227-D-826",
+        [
+            "DETAIL EXPLANATION OF CONTROL",
+            "LB.20797",
+            "OPERATION FOR DIAGRAM 227-D-826",
+            "The control about to be described in detail",
+        ],
+    )
+    assert not bookmark_agent.matches_observation(
+        "Detail Explanation of Control Operation for Diagram 227-D-826",
+        ["DETAIL EXPLANATION OF CONTROL", "OPERATION FOR DIAGRAM 760-C-238"],
+    )
+
+
+def test_chat_batches_independent_inspection_calls(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    calls = []
+
+    def mock_request(saved, route, payload):
+        assert route == "chat/completions"
+        calls.append(payload)
+        if len(calls) == 1:
+            assert payload["tools"]
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "read-two",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [2], "images": False}
+                                        ),
+                                    },
+                                },
+                                {
+                                    "id": "read-three",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [3], "images": False}
+                                        ),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        tool_ids = [
+            message.get("tool_call_id")
+            for message in payload["messages"]
+            if message.get("role") == "tool"
+        ]
+        assert tool_ids[:2] == ["read-two", "read-three"]
+        plan = {
+            "decision": "generate",
+            "bookmarks": [
+                proposal("main", TITLES[1], 2, ["E1"]),
+                proposal("sub", TITLES[2], 3, ["E2"], "main"),
+            ],
+            "unresolved": [],
+            "reparent": [],
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(plan)}}],
+            "usage": {"prompt_tokens": 150, "completion_tokens": 30},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-batch"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        [],
+        overview_for=lambda pages: b"image",
+    )
+    assert len(calls) == 2
+    assert result["status"] == "applied"
+    assert result["outline"] == [[1, TITLES[1], 2], [2, TITLES[2], 3]]
+
+
+def test_local_complete_gate_requires_supported_resolved_hierarchy(monkeypatch):
+    from folderocr import indexed_navigation
+    from folderocr.indexed_navigation import Entry, IndexedOutline, Target
+
+    records = [page("Cover"), page("Pump Disassembly"), page("Periodic Inspection")]
+    records[1]["lines"].append(
+        {"text": "Pump Disassembly", "quad": [[70, 100], [280, 100], [280, 116], [70, 116]]}
+    )
+    records[2]["lines"].append(
+        {"text": "Periodic Inspection", "quad": [[70, 100], [280, 100], [280, 116], [70, 116]]}
+    )
+    features = [{"kind": "cover"}, {"kind": "text"}, {"kind": "text"}]
+    row = Entry(1, "1", "Pump Disassembly", ("R1", 2), "")
+    other = Entry(1, "2", "Periodic Inspection", ("R1", 3), "")
+    target = Target(2, "Pump Disassembly", ("R1", 2), "1", 0.15, 40, True)
+    target2 = Target(3, "Periodic Inspection", ("R1", 3), "2", 0.15, 40, True)
+    plan = IndexedOutline([row, other], [("cover", "", "Cover", 1)], [[target], [target2]])
+    local = [[1, "Cover", 1], [1, "1. Pump Disassembly", 2], [1, "2. Periodic Inspection", 3]]
+    scanned = navigation.scan(records, features)
+    monkeypatch.setattr(indexed_navigation, "analyze", lambda *_: plan)
+    monkeypatch.setattr(navigation, "_unexplained_starts", lambda *_: False)
+    assert navigation.local_outline_complete(records, features, local, scanned)
+    # A missing row destination is not complete.
+    unresolved = IndexedOutline([row, other], [("cover", "", "Cover", 1)], [[target], []])
+    monkeypatch.setattr(indexed_navigation, "analyze", lambda *_: unresolved)
+    assert not navigation.local_outline_complete(records, features, local, scanned)
+    # A destination without a matching page heading is not independently supported.
+    unsupported = IndexedOutline(
+        [Entry(1, "3", "Missing Heading", ("R1", 2), "")],
+        [],
+        [[Target(2, "Other Text", ("R1", 2), "", 0.15, 40, True)]],
+    )
+    monkeypatch.setattr(indexed_navigation, "analyze", lambda *_: unsupported)
+    assert not navigation.local_outline_complete(
+        records, features, [[1, "3. Missing Heading", 2]], scanned
+    )
+    # A credible unexplained supplement prevents the model-skip gate.
+    monkeypatch.setattr(indexed_navigation, "analyze", lambda *_: plan)
+    monkeypatch.setattr(navigation, "_unexplained_starts", lambda *_: True)
+    assert not navigation.local_outline_complete(records, features, local, scanned)
+
+
+def test_assist_skips_agent_only_when_local_outline_is_complete(monkeypatch):
+    from folderocr import bookmark_agent
+
+    records = [page("Only Page")]
+    features = [{"kind": "text"}]
+    local = [[1, "Only Page", 1]]
+    monkeypatch.setattr(
+        assistant,
+        "load",
+        lambda _: {
+            "config": {
+                "mode": "local",
+                "automatic": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+            }
+        },
+    )
+    monkeypatch.setattr(navigation, "local_outline_complete", lambda *_: True)
+    monkeypatch.setattr(
+        bookmark_agent,
+        "explore",
+        lambda *args: pytest.fail("Complete local outline should skip the agent"),
+    )
+    assert navigation.assist(None, None, {}, records, features, local) is None
+    monkeypatch.setattr(navigation, "local_outline_complete", lambda *_: False)
+    sentinel = {"status": "checked"}
+    calls = []
+    monkeypatch.setattr(
+        bookmark_agent,
+        "explore",
+        lambda *args: calls.append(args) or sentinel,
+    )
+    assert navigation.assist(None, None, {}, records, features, local) is sentinel
+    assert len(calls) == 1
+
+
 def test_worker_writes_verified_sol_navigation(paths, monkeypatch):
     settings(paths)
     with fitz.open() as doc:

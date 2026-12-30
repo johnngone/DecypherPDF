@@ -761,7 +761,7 @@ def build_pool(records, features, local, scanned, reads=()):
         add(n, title, "local anchor", evidence={"depth": depth})
     _add_structural_covers(cards, lines, features, add)
     for item in numbered_openers(lines):
-        add(item.page, item.title, "OCR cue")
+        add(item.page, item.title, "OCR cue", evidence={"numbered_heading": True})
     for (_, title, n), children, proof in group_links(lines, reads, features):
         add(n, title, "group rule", "group", evidence=proof)
         parent = nodes.get((n, title_key(excerpt(title))))
@@ -850,6 +850,52 @@ def build_pool(records, features, local, scanned, reads=()):
             for candidate in marked:
                 candidate.pop("body_heading", None)
     return list(cards.values()), audit
+
+
+def structure_candidates(cards, features):
+    """Find evidence of navigation structure, separate from plausible OCR labels."""
+    result = {}
+    for card in cards:
+        kind = card.get("kind")
+        sheet = features[card["page"] - 1].get("sheet")
+        for candidate in card["candidates"]:
+            if candidate["role"] not in {"section", "group"} or candidate.get("front_matter"):
+                continue
+            sources = candidate["sources"]
+            evidence = candidate.get("evidence", ())
+            if "group rule" in sources:
+                basis = "drawing group"
+            elif any(isinstance(proof, dict) and proof.get("contents_page") for proof in evidence):
+                basis = "indexed destination"
+            elif any(isinstance(proof, dict) and proof.get("numbered_heading") for proof in evidence):
+                basis = "numbered heading series"
+            elif sheet is not None and candidate.get("h") and kind != "cover":
+                basis = "numbered sheet"
+            elif kind in {None, "text", "uncertain"} and (
+                candidate.get("body_heading")
+                or (
+                    candidate.get("y") is not None
+                    and candidate["y"] <= 0.30
+                    and candidate.get("h", 0) >= 0.016
+                )
+            ):
+                basis = "section heading"
+            else:
+                continue
+            result[candidate["id"]] = dict(candidate, structure=basis)
+    return result
+
+
+def supports_outline(candidates):
+    """An isolated display heading or sheet label does not establish an outline."""
+    candidates = list(candidates)
+    return any(
+        item.get("structure") in {"drawing group", "indexed destination", "numbered heading series"}
+        for item in candidates
+    ) or (
+        len({item["page"] for item in candidates}) >= 2
+        and len({title_key(item["title"]) for item in candidates}) >= 2
+    )
 
 
 def estimated_tokens(text):

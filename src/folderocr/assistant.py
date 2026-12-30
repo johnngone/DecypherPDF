@@ -252,7 +252,7 @@ def settle_spending(db, reservation, amount):
 
 
 def openai_bookmark_response(saved, db, job, payload, input_estimate):
-    """Bill each turn against the same budget as document chat."""
+    """Bill each Responses API bookmark turn against the assistant budget."""
     config = Assistant.model_validate(saved["config"])
     input_rate = max(2.0, config.input_rate)
     output_rate = max(10.0, config.output_rate)
@@ -274,6 +274,53 @@ def openai_bookmark_response(saved, db, job, payload, input_estimate):
     cost = ((inp - cached) * input_rate + cached * input_rate * 0.05 + out * output_rate) / 1e6
     settle_spending(db, reservation, cost)
     return response, dict(input=inp, output=out, cost=cost, estimated=not bool(usage))
+
+
+def chat_bookmark_response(saved, db, job, payload, input_estimate):
+    """Bill a chat-completions bookmark turn against the same assistant budget."""
+    config = Assistant.model_validate(saved["config"])
+    limit = payload.get("max_tokens") or payload.get("max_completion_tokens") or 0
+    estimate = (
+        (input_estimate * config.input_rate + limit * config.output_rate) / 1e6
+        if config.mode == "cloud"
+        else 0
+    )
+    reservation = reserve_spending(db, job, config, estimate)
+    response = request(saved, "chat/completions", payload)
+    if not isinstance(response, dict):
+        raise ValueError("Unexpected provider response")
+    choices = response.get("choices")
+    if (
+        not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], dict)
+        or not isinstance(choices[0].get("message"), dict)
+    ):
+        raise ValueError("Unexpected provider response")
+    message = choices[0]["message"]
+    usage = response.get("usage")
+    estimated = not isinstance(usage, dict)
+    inp, out = input_estimate, limit
+    if not estimated:
+        prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if type(prompt_tokens) is int and prompt_tokens >= 0 and type(completion_tokens) is int and completion_tokens >= 0:
+            inp, out = prompt_tokens, completion_tokens
+        else:
+            estimated = True
+    cost = (
+        (inp * config.input_rate + out * config.output_rate) / 1e6
+        if config.mode == "cloud"
+        else 0
+    )
+    settle_spending(db, reservation, cost)
+    return message, dict(input=inp, output=out, cost=cost, estimated=estimated)
+
+
+def bookmark_response(saved, db, job, payload, input_estimate):
+    """Dispatch one shared bookmark-agent turn to the configured provider protocol."""
+    if uses_openai_sol(saved["config"]):
+        return openai_bookmark_response(saved, db, job, payload, input_estimate)
+    return chat_bookmark_response(saved, db, job, payload, input_estimate)
 
 
 class Action(StrictModel):
@@ -590,11 +637,17 @@ def complete(
 def investigate(paths, db, job, records, analysis):
     from .layout import evidence
 
+    navigation = analysis.get("bookmark_review")
+    skipped = navigation and navigation["status"] == "skipped"
+    parts = []
+    if skipped:
+        parts.append("Automatic bookmarks skipped. No reliable section or sheet structure was confirmed.")
+    investigation = paths.work / job["id"] / "investigation.json"
     a = load(paths)["config"]
     if not a["automatic"] or a["mode"] == "offline":
+        if parts:
+            atomic_json(investigation, dict(role="assistant", content=parts[0]))
         return
-    navigation = analysis.get("bookmark_review")
-    parts = []
     if navigation and (message := navigation.get("message")):
         parts.append(f"Automatic bookmark review stopped. {message}")
     if navigation and navigation["status"] != "unavailable":
@@ -615,7 +668,7 @@ def investigate(paths, db, job, records, analysis):
     ][:12]
     if not uncertain:
         if parts:
-            atomic_json(paths.work / job["id"] / "investigation.json", {
+            atomic_json(investigation, {
                 "role": "assistant", "content": "\n\n".join(parts),
             })
         return
@@ -634,13 +687,18 @@ def investigate(paths, db, job, records, analysis):
         (n, " ".join(line["text"] for line in records[n - 1]["lines"][:12])[:450])
         for n in pages
     ]
+    instruction = (
+        "Review the local warnings and suggest corrections to ambiguous headings. "
+        if skipped else
+        "Review the local warnings and suggest corrections to ambiguous headings or bookmarks. "
+    )
     try:
         msg = complete(
             paths,
             db,
             job,
-            "Review the local warnings and suggest corrections to ambiguous headings or bookmarks. "
-            "Use page order, geometry and printed page labels together. A draw-up or foldout can carry sideways labels while the sheet is upright. "
+            instruction
+            + "Use page order, geometry and printed page labels together. A draw-up or foldout can carry sideways labels while the sheet is upright. "
             "Do not infer an absent page or a safe stitch solely from OCR. Cite the PDF page and suggest a filename only if identifiable.\n"
             + json.dumps(
                 {"warnings": uncertain, "layout": page_map, "ocr_excerpts": excerpts}
@@ -655,4 +713,4 @@ def investigate(paths, db, job, records, analysis):
         )
     if parts:
         msg["content"] = "\n\n".join([*parts, msg["content"]])
-    atomic_json(paths.work / job["id"] / "investigation.json", msg)
+    atomic_json(investigation, msg)

@@ -172,7 +172,7 @@ def test_visual_survey_cannot_promote_an_extra_heading_above_existing_children(
 
 
 @pytest.mark.parametrize("mode,images", [("local", False), ("cloud", False), ("cloud", True)])
-def test_section_discovery_checks_page_evidence_and_applies_without_contents(monkeypatch, mode, images):
+def test_shared_agent_uses_tools_and_vision_without_contents(paths, db, monkeypatch, mode, images):
     records = [
         page(("Sample Pump Manual", 200, 100, 200)),
         page(("Pump Disassembly", 70, 100, 160)),
@@ -181,49 +181,119 @@ def test_section_discovery_checks_page_evidence_and_applies_without_contents(mon
         page(),
         page(("Periodic Inspection", 70, 100, 170)),
     ]
-    monkeypatch.setattr(assistant, "load", lambda _: {
-        "config": {"mode": mode, "images": images, "automatic": True},
-    })
+    url, model = (
+        ("http://localhost:11434/v1", "qwen3.5:9b")
+        if mode == "local"
+        else ("https://api.deepseek.com/v1", "deepseek-flash")
+    )
+    monkeypatch.setattr(
+        assistant,
+        "load",
+        lambda _: {
+            "config": {
+                "mode": mode,
+                "images": images,
+                "allow_http": mode == "local",
+                "automatic": True,
+                "url": url,
+                "model": model,
+            }
+        },
+    )
     rendered = []
+    calls = []
 
     def render(pages):
         rendered.append(list(pages))
         return b"labeled scans"
 
-    def start(number, role, heading):
-        return {"page": number, "kind": role, "heading": heading, "title": heading}
+    plan = {
+        "decision": "generate",
+        "bookmarks": [
+            {
+                "id": "main",
+                "parent_id": None,
+                "page": 2,
+                "title": "Pump Disassembly",
+                "role": "section",
+                "quote": "Pump Disassembly",
+                "evidence": ["E2"],
+            },
+            {
+                "id": "seal",
+                "parent_id": "main",
+                "page": 3,
+                "title": "Replacing the Shaft Seal",
+                "role": "subsection",
+                "quote": "Replacing the Shaft Seal",
+                "evidence": ["E3"],
+            },
+        ],
+        "unresolved": [],
+        "reparent": [],
+    }
 
-    def complete(paths, db, job, prompt, **kwargs):
-        assert not kwargs["tools"]
-        assert bool(kwargs["image"]) == (mode == "local" or images)
-        context = json.loads(prompt.splitlines()[-1])
-        if isinstance(context, dict):
-            entries = [
-                start(1, "front_cover", "Sample Pump Manual"),
-                start(2, "section", "Pump Disassembly"),
-                start(3, "subsection", "Replacing the Shaft Seal"),
-                start(4, "section", "Pressure Test"),
-                start(5, "section", "Imagined Appendix"),
-                start(6, "section", "Periodic Inspection"),
-                start(7, "section", "Page Outside the Supplied Batch"),
-            ]
-            response = {"starts": [entry for entry in entries if entry["page"] in {*context["pdf_pages"], 7}]}
-        else:
-            heading = "Pressure Test" if context[0][1] == 4 else "Imagined Appendix"
-            response = {"read": [{"id": 0, "page": 4, "heading": heading}]}
-        return {"content": f"```json\n{json.dumps(response)}\n```\nExplanation from provider."}
+    def provider(saved, route, payload):
+        assert route == "chat/completions"
+        calls.append(payload)
+        if len(calls) == 1:
+            assert payload["tools"]
+            assert payload["messages"][0]["role"] == "system"
+            start = json.loads(payload["messages"][1]["content"])
+            assert start["image_sharing"] == (mode == "local" or images)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [1, 2, 3, 4], "images": True}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        image_sent = any(
+            isinstance(message.get("content"), list)
+            and any(part.get("type") == "image_url" for part in message["content"])
+            for message in payload["messages"]
+        )
+        assert bool(rendered) == (mode == "local" or images) == image_sent
+        if mode == "local" or images:
+            assert rendered == [[1, 2, 3, 4]]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(plan),
+                        "tool_calls": [],
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+        }
 
-    monkeypatch.setattr(assistant, "complete", complete)
-    result = navigation.assist(None, None, {}, records, [{}] * len(records), [], overview_for=render)
-    expected = [[1, "Cover", 1], [1, "Pump Disassembly", 2], [2, "Replacing the Shaft Seal", 3]]
-    if mode == "local" or images:
-        assert rendered == [[1, 2, 3, 4], [4], [5, 6], [5]]
-        expected.append([1, "Pressure Test", 4])
-    else:
-        assert rendered == []
-    expected.append([1, "Periodic Inspection", 6])
-    assert result["outline"] == expected
+    monkeypatch.setattr(assistant, "request", provider)
+    result = navigation.assist(
+        paths, db, {"id": f"shared-{mode}-{images}"},
+        records, [{}] * len(records), [], overview_for=render,
+    )
     assert result["status"] == "applied"
+    assert result["outline"] == [
+        [1, "Pump Disassembly", 2],
+        [2, "Replacing the Shaft Seal", 3],
+    ]
+    assert len(calls) == 2
 
 
 def test_visual_workflow_starts_at_drawing_with_matching_masthead():

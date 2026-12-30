@@ -287,7 +287,9 @@ def test_choose_uses_bounded_prompts_and_verifies_model_answers():
     assert result["accepted"] == [[1, "Starting Procedure", 2]]
 
 
-def test_assist_routes_configured_provider_to_chooser(monkeypatch):
+def test_assist_routes_configured_provider_to_shared_agent(monkeypatch):
+    from folderocr import bookmark_agent
+
     records = [
         {"size_pt": [400, 500], "lines": []},
         {"size_pt": [400, 500], "lines": []},
@@ -312,9 +314,9 @@ def test_assist_routes_configured_provider_to_chooser(monkeypatch):
     sentinel = {"status": "checked", "outline": [], "verified": [], "needs_review": []}
     calls = []
     monkeypatch.setattr(
-        navigation,
-        "assist_chooser",
-        lambda *args, **kwargs: calls.append((args, kwargs)) or sentinel,
+        bookmark_agent,
+        "explore",
+        lambda *args: calls.append(args) or sentinel,
     )
     result = navigation.assist(
         None, None, {}, records, features, [],
@@ -322,4 +324,5 @@ def test_assist_routes_configured_provider_to_chooser(monkeypatch):
     )
     assert result is sentinel
     assert len(calls) == 1
-    assert calls[0][0][5] == []
+    assert calls[0][0]["config"]["model"] == "qwen3.5:9b"
+    assert calls[0][5] == []
