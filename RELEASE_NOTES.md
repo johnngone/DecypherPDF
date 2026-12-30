@@ -1,3 +1,10 @@
+# DecypherPDF 0.7.2
+
+- Harden the GPU self-test lifecycle: verification errors leave a clear unavailable state, the probe is cancelled and joined on shutdown, and explicit CPU jobs can start while GPU checking continues.
+- Refund estimated assistant spending reservations when provider requests fail, and enforce the local GPU-busy guard across the shared bookmark adapters.
+- Restore a document-wide 300-second deadline and 32-call budget for the shared bookmark agent, including per-request timeouts.
+- Add regression tests for probe failures and shutdown, spending refunds, agent deadlines, and GPU-busy guards.
+
 # DecypherPDF 0.7.1
 
 - Unify automatic bookmark review for OpenAI Sol, local Qwen, DeepSeek, and other OpenAI-compatible providers through the same document-tool agent, shared plan verification, and skip decision.

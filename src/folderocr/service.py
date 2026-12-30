@@ -86,7 +86,14 @@ class Service:
         self.logs = {}
         self.observer = None
         self.thread = None
-        self.gpu = {"state": "checking", "message": "Checking GPU execution"}
+        self.gpu = (
+            {"state": "checking", "message": "Checking GPU execution"}
+            if enabled
+            else {"state": "disabled", "message": "Background processing disabled"}
+        )
+        self.model_error = None
+        self._probe_stop = threading.Event()
+        self._probe_thread = None
         self.loop_error = None
         self._metrics_process = psutil.Process()
         self._metrics_process.cpu_percent()
@@ -166,9 +173,14 @@ class Service:
             self.observer.start()
         except Exception:
             self.observer = None  # periodic reconciliation still works
-        threading.Thread(
+        self._probe_stop.clear()
+        self.gpu = {"state": "checking", "message": "Checking GPU execution"}
+        self.model_error = None
+        self._verified_models = None
+        self._probe_thread = threading.Thread(
             target=self._probe_gpu, name="gpu-self-test", daemon=True
-        ).start()
+        )
+        self._probe_thread.start()
         self.thread = threading.Thread(
             target=self._loop, name="folder-ocr-service", daemon=True
         )
@@ -176,11 +188,16 @@ class Service:
 
     def stop(self):
         self.stopping.set()
+        self._probe_stop.set()
         if self.observer:
             self.observer.stop()
             self.observer.join(timeout=5)
         if self.thread:
             self.thread.join(timeout=5)
+        if self._probe_thread:
+            self._probe_thread.join(timeout=5)
+        if self.gpu.get("state") == "checking":
+            self.gpu = {"state": "disabled", "message": "Service stopped"}
         for process in list(self.processes.values()):
             kill_tree(process)
         for stream in self.logs.values():
@@ -192,33 +209,68 @@ class Service:
     def _probe_gpu(self):
         from .engine import model_status
 
-        self._verified_models = model_status(self.paths.models, verify=True)
-        devices = gpu_metrics()["devices"]
-        if not devices:
-            self.gpu = {
-                "state": "unavailable",
-                "message": "No NVIDIA GPU exposed to this container",
-            }
-            return
-        # Probe in an isolated subprocess through the same bridge jobs use.
-        client = None
         try:
-            from .gpu import GPUClient
+            if self._probe_stop.is_set():
+                return
+            try:
+                models = model_status(self.paths.models, verify=True)
+            except Exception as error:
+                self._verified_models = {}
+                self.model_error = f"Model verification failed: {error}"
+                if not self._probe_stop.is_set():
+                    self.gpu = {
+                        "state": "unavailable",
+                        "message": self.model_error,
+                    }
+                return
+            if self._probe_stop.is_set():
+                return
+            self._verified_models = models
+            if not models or not all(models.values()):
+                self.model_error = "Bundled OCR models are missing or invalid"
+                self.gpu = {"state": "unavailable", "message": self.model_error}
+                return
+            self.model_error = None
+            devices = gpu_metrics().get("devices", [])
+            if self._probe_stop.is_set():
+                return
+            if not devices:
+                self.gpu = {
+                    "state": "unavailable",
+                    "message": "No NVIDIA GPU exposed to this container",
+                }
+                return
+            # Probe in an isolated subprocess through the same bridge jobs use.
+            client = None
+            try:
+                from .gpu import GPUClient
 
-            settings = self.db.settings()
-            client = GPUClient(
-                Profile(name="GPU self-test"), settings.resources, self.paths
-            )
-            self.gpu = {
-                "state": "ready",
-                "message": "CUDA model self-test passed",
-                "runtime": client.metadata,
-            }
+                settings = self.db.settings()
+                client = GPUClient(
+                    Profile(name="GPU self-test"),
+                    settings.resources,
+                    self.paths,
+                    cancel=self._probe_stop,
+                )
+                if self._probe_stop.is_set():
+                    return
+                self.gpu = {
+                    "state": "ready",
+                    "message": "CUDA model self-test passed",
+                    "runtime": client.metadata,
+                }
+            finally:
+                if client:
+                    client.close()
         except Exception as error:
-            self.gpu = {"state": "unavailable", "message": str(error)}
+            if not self._probe_stop.is_set():
+                self.gpu = {"state": "unavailable", "message": str(error)}
         finally:
-            if client:
-                client.close()
+            if self.gpu.get("state") == "checking" and not self._probe_stop.is_set():
+                self.gpu = {
+                    "state": "unavailable",
+                    "message": "GPU self-test did not complete",
+                }
 
     def observe(self, path):
         try:
@@ -301,12 +353,11 @@ class Service:
                                     stage="Worker exited",
                                     error=f"Worker exited with code {process.returncode}; inspect job log",
                                 )
-                if not settings.paused and self.gpu["state"] != "checking":
+                if not settings.paused and self._verified_models:
                     from .engine import model_status
 
                     if (
-                        self._verified_models
-                        and all(self._verified_models.values())
+                        all(self._verified_models.values())
                         and all(model_status(self.paths.models).values())
                     ):
                         self._schedule(settings)
@@ -420,6 +471,12 @@ class Service:
             ):
                 continue
             wanted = job["resources"]["device"]
+            if (
+                not job.get("force_cpu")
+                and wanted in {"gpu", "auto"}
+                and self.gpu["state"] == "checking"
+            ):
+                continue
             actual = (
                 "cpu"
                 if job.get("force_cpu") or wanted == "cpu"
@@ -699,13 +756,21 @@ class Service:
             except OSError as error:
                 checks[name] = {"writable": False, "error": str(error)}
                 errors.append(f"{name} is not writable")
-        models = (
-            self._verified_models
-            if self._verified_models is not None
-            else model_status(self.paths.models)
-        )
-        if not all(models.values()):
-            errors.append("Bundled OCR models are missing")
+        model_error = None
+        if self._verified_models is not None:
+            models = self._verified_models
+        else:
+            try:
+                models = model_status(self.paths.models)
+            except Exception as error:
+                models = {}
+                model_error = f"Model verification failed: {error}"
+        if not models or not all(models.values()):
+            errors.append(
+                self.model_error
+                or model_error
+                or "Bundled OCR models are missing"
+            )
         if self.loop_error:
             errors.append(self.loop_error)
         try:

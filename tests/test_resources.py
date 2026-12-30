@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -339,6 +340,84 @@ def test_scheduler_waits_when_memory_is_unavailable(paths, monkeypatch):
     service._schedule(service.db.settings())
     assert service.db.get(job["id"])["state"] == "queued"
     assert "Waiting for RAM" in service.db.get(job["id"])["stage"]
+
+
+def test_gpu_probe_exception_clears_checking_and_reports_model_error(paths, monkeypatch):
+    from folderocr import engine
+    from folderocr.service import Service
+
+    service = Service(paths)
+    monkeypatch.setattr(
+        engine,
+        "model_status",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bad model manifest")),
+    )
+    service._probe_gpu()
+    assert service.gpu["state"] == "unavailable"
+    assert service._verified_models == {}
+    assert "Model verification failed" in service.model_error
+    health = service.health()
+    assert not health["ok"]
+    assert any("Model verification failed" in error for error in health["errors"])
+
+
+def test_gpu_probe_is_cancelled_and_joined_on_stop(paths):
+    from folderocr.service import Service
+
+    service = Service(paths)
+    entered = threading.Event()
+
+    def probe():
+        entered.set()
+        service._probe_stop.wait(5)
+
+    service._probe_gpu = probe
+    service._loop = lambda: None
+    service.start()
+    try:
+        assert entered.wait(2)
+    finally:
+        service.stop()
+    assert service._probe_stop.is_set()
+    assert service._probe_thread is not None and not service._probe_thread.is_alive()
+    assert service.gpu["state"] == "disabled"
+
+
+def test_explicit_cpu_job_schedules_while_gpu_probe_is_checking(paths, monkeypatch):
+    from folderocr import resources, service as service_module
+    from folderocr.service import Service
+
+    service = Service(paths)
+    service._verified_models = {"models": True}
+    service.gpu = {"state": "checking", "message": "Checking GPU execution"}
+    job = queued(paths, service.db)
+    service.db.update(
+        job["id"], resources={**job["resources"], "device": "cpu"}
+    )
+    monkeypatch.setattr(
+        resources,
+        "capacity",
+        lambda: {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 4096},
+    )
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    launched = []
+    monkeypatch.setattr(
+        service_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launched.append(args) or Process(),
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert launched and current["state"] == "staging"
+    assert current["actual_device"] == "cpu"
+    service.logs.pop(job["id"]).close()
+    service.processes.clear()
 
 
 def test_backoff_and_pause_survive_service_restart(paths, monkeypatch):

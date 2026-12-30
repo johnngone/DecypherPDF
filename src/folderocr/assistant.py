@@ -225,6 +225,30 @@ class SpendingLimit(ValueError):
     pass
 
 
+def _ensure_local_gpu_available(config, db):
+    if db is None or config.mode != "local":
+        return
+    if any(
+        j.get("actual_device") == "gpu" and j["state"] == "processing"
+        for j in db.jobs({"processing"})
+    ):
+        raise ValueError("GPU busy with OCR. Retry after processing.")
+
+
+def _send_request(saved, route, payload, timeout=None):
+    if timeout is None or timeout == 90:
+        return request(saved, route, payload)
+    return request(saved, route, payload, timeout=timeout)
+
+
+def _request_with_refund(saved, db, reservation, route, payload, timeout=None):
+    try:
+        return _send_request(saved, route, payload, timeout)
+    except Exception:
+        settle_spending(db, reservation, 0)
+        raise
+
+
 def reserve_spending(db, job, config, estimate):
     with db.connection(True) as con:
         con.execute(
@@ -251,7 +275,9 @@ def settle_spending(db, reservation, amount):
         con.execute("UPDATE spending SET amount=? WHERE rowid=?", (amount, reservation))
 
 
-def openai_bookmark_response(saved, db, job, payload, input_estimate):
+def openai_bookmark_response(
+    saved, db, job, payload, input_estimate, *, timeout=None
+):
     """Bill each Responses API bookmark turn against the assistant budget."""
     config = Assistant.model_validate(saved["config"])
     input_rate = max(2.0, config.input_rate)
@@ -259,7 +285,9 @@ def openai_bookmark_response(saved, db, job, payload, input_estimate):
     limit = payload["max_output_tokens"]
     estimate = (input_estimate * input_rate + limit * output_rate) / 1e6
     reservation = reserve_spending(db, job, config, estimate)
-    response = request(saved, "responses", payload)
+    response = _request_with_refund(
+        saved, db, reservation, "responses", payload, timeout
+    )
     if not isinstance(response, dict):
         raise ValueError("Unexpected OpenAI response")
     usage = response.get("usage") or {}
@@ -276,7 +304,9 @@ def openai_bookmark_response(saved, db, job, payload, input_estimate):
     return response, dict(input=inp, output=out, cost=cost, estimated=not bool(usage))
 
 
-def chat_bookmark_response(saved, db, job, payload, input_estimate):
+def chat_bookmark_response(
+    saved, db, job, payload, input_estimate, *, timeout=None
+):
     """Bill a chat-completions bookmark turn against the same assistant budget."""
     config = Assistant.model_validate(saved["config"])
     limit = payload.get("max_tokens") or payload.get("max_completion_tokens") or 0
@@ -286,7 +316,9 @@ def chat_bookmark_response(saved, db, job, payload, input_estimate):
         else 0
     )
     reservation = reserve_spending(db, job, config, estimate)
-    response = request(saved, "chat/completions", payload)
+    response = _request_with_refund(
+        saved, db, reservation, "chat/completions", payload, timeout
+    )
     if not isinstance(response, dict):
         raise ValueError("Unexpected provider response")
     choices = response.get("choices")
@@ -316,11 +348,19 @@ def chat_bookmark_response(saved, db, job, payload, input_estimate):
     return message, dict(input=inp, output=out, cost=cost, estimated=estimated)
 
 
-def bookmark_response(saved, db, job, payload, input_estimate):
+def bookmark_response(
+    saved, db, job, payload, input_estimate, *, timeout=None
+):
     """Dispatch one shared bookmark-agent turn to the configured provider protocol."""
+    config = Assistant.model_validate(saved["config"])
+    _ensure_local_gpu_available(config, db)
     if uses_openai_sol(saved["config"]):
-        return openai_bookmark_response(saved, db, job, payload, input_estimate)
-    return chat_bookmark_response(saved, db, job, payload, input_estimate)
+        return openai_bookmark_response(
+            saved, db, job, payload, input_estimate, timeout=timeout
+        )
+    return chat_bookmark_response(
+        saved, db, job, payload, input_estimate, timeout=timeout
+    )
 
 
 class Action(StrictModel):
@@ -524,11 +564,7 @@ def complete(
         raise ValueError("Assistant is offline")
     if image and config.mode == "cloud" and not config.images:
         raise ValueError("Cloud image sharing is disabled")
-    if config.mode == "local" and any(
-        j.get("actual_device") == "gpu" and j["state"] == "processing"
-        for j in db.jobs({"processing"})
-    ):
-        raise ValueError("GPU busy with OCR. Retry after processing.")
+    _ensure_local_gpu_available(config, db)
     if system_prompt is None:
         system_prompt = BOOKMARK_SYSTEM if navigation else SYSTEM
     messages = [
@@ -586,10 +622,9 @@ def complete(
     )
     rid = reserve_spending(db, job, config, estimate)
     try:
-        if timeout is None:
-            result = request(a, "chat/completions", payload)
-        else:
-            result = request(a, "chat/completions", payload, timeout=timeout)
+        result = _request_with_refund(
+            a, db, rid, "chat/completions", payload, timeout
+        )
         msg = result["choices"][0]["message"]
         usage = result.get("usage") or {}
         inp = usage.get("prompt_tokens", approx)

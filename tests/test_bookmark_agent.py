@@ -5,9 +5,10 @@ import pymupdf as fitz
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeEngine
+from conftest import FakeEngine, make_pdf
 from folderocr import assistant, navigation
 from folderocr.config import builtin_profiles
+from folderocr.files import fingerprint
 from folderocr.layout import bookmark_overview, bookmark_region
 from folderocr.web import create_app
 from folderocr.worker import process_job
@@ -214,6 +215,121 @@ def test_sol_respects_assistant_budget(paths, db, monkeypatch):
     assert result["status"] == "unavailable"
     assert result["outline"] == seeds
     assert result["message"] == "Assistant budget reached"
+
+
+def test_failed_bookmark_request_refunds_its_spending_reservation(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+                per_job=1,
+                monthly=10,
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ValueError("Provider returned HTTP 429.")
+        ),
+    )
+    with pytest.raises(ValueError):
+        assistant.chat_bookmark_response(
+            saved,
+            db,
+            {"id": "failed-request"},
+            {
+                "model": "deepseek-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 100,
+            },
+            1000,
+        )
+    with db.connection() as con:
+        rows = con.execute(
+            "SELECT amount FROM spending WHERE job=?", ("failed-request",)
+        ).fetchall()
+    assert [row[0] for row in rows] == [0]
+
+
+def test_shared_agent_enforces_document_deadline_before_provider_call(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    records = [page(title) for title in TITLES]
+    features = [{} for _ in TITLES]
+    scanned = navigation.scan(records, features)
+    calls = []
+    monkeypatch.setattr(
+        assistant,
+        "bookmark_response",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    result = bookmark_agent.explore(
+        saved,
+        db,
+        {"id": "deadline"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+        seconds=0,
+    )
+    assert not calls
+    assert result["status"] == "unavailable"
+    assert "time limit" in result["message"]
+
+
+def test_local_bookmark_request_respects_gpu_busy_guard(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+            )
+        ),
+    )
+    source = make_pdf(paths.input / "busy.pdf")
+    job = db.enqueue(source, source.name, fingerprint(source))
+    db.update(job["id"], state="processing", actual_device="gpu")
+    calls = []
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    records = [page(title) for title in TITLES]
+    features = [{} for _ in TITLES]
+    result = navigation.assist(
+        paths, db, {"id": "gpu-busy"}, records, features, []
+    )
+    assert not calls
+    assert result["status"] == "unavailable"
+    assert "GPU busy with OCR" in result["message"]
 
 
 def test_chat_provider_uses_shared_agent_skip_decision(paths, db, monkeypatch):

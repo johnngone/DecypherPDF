@@ -8,6 +8,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,8 @@ from .runtime import ResourcePressure
 
 
 class GPUClient:
-    def __init__(self, profile, resources, paths):
+    def __init__(self, profile, resources, paths, cancel=None):
+        self._cancel = cancel if cancel is not None else threading.Event()
         environment = os.environ.copy()
         libraries = os.getenv("FOLDER_OCR_GPU_LIBS")
         if libraries:
@@ -53,9 +55,19 @@ class GPUClient:
             reply = self._receive(timeout=120)
             self.metadata = reply["metadata"]
         except BaseException:
-            self.process.kill()
-            self.process.wait()
+            self._shutdown_process()
             raise
+
+    def _shutdown_process(self):
+        if self.process.poll() is None:
+            try:
+                self.process.kill()
+            except OSError:
+                pass
+        try:
+            self.process.wait(timeout=5)
+        except Exception:
+            pass
 
     def _send(self, value):
         try:
@@ -65,12 +77,20 @@ class GPUClient:
             raise GPUError("GPU worker exited; inspect the job log") from error
 
     def _receive(self, timeout=600):
-        try:
-            line = self.messages.get(timeout=timeout)
-        except queue.Empty as error:
-            self.process.kill()
-            self.process.wait()
-            raise GPUError("GPU worker timed out") from error
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._cancel.is_set():
+                self._shutdown_process()
+                raise GPUError("GPU worker cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._shutdown_process()
+                raise GPUError("GPU worker timed out")
+            try:
+                line = self.messages.get(timeout=min(0.25, remaining))
+                break
+            except queue.Empty:
+                continue
         if not line:
             raise GPUError("GPU worker exited without a result; inspect the job log")
         value = json.loads(line)

@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -763,10 +764,34 @@ def compact_chat_messages(messages):
 
 
 def explore(
-    saved, db, job, records, features, local, evidence, check, overview, region
+    saved,
+    db,
+    job,
+    records,
+    features,
+    local,
+    evidence,
+    check,
+    overview,
+    region,
+    *,
+    calls=32,
+    seconds=300,
 ):
     """Run the same document-tool agent for every configured provider protocol."""
     config = saved["config"]
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    calls_left = max(0, int(calls))
+
+    def take_budget():
+        nonlocal calls_left
+        if calls_left <= 0:
+            return None, "The bookmark review reached its call limit."
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "The bookmark review reached its time limit."
+        calls_left -= 1
+        return min(90.0, max(1.0, remaining)), None
     sol = assistant.uses_openai_sol(config)
     images = config.get("mode") == "local" or bool(config.get("images"))
     document = Document(
@@ -842,9 +867,13 @@ def explore(
             if estimated > MAX_ESTIMATED_INPUT:
                 failure = "The bookmark review reached its context limit."
                 break
+            timeout, budget_failure = take_budget()
+            if budget_failure:
+                failure = budget_failure
+                break
             try:
                 response, used = assistant.bookmark_response(
-                    saved, db, job, payload, estimated
+                    saved, db, job, payload, estimated, timeout=timeout
                 )
             except assistant.SpendingLimit as exc:
                 if finish or document.reviewed is not None:
@@ -860,9 +889,13 @@ def explore(
                     tool_choice="none", reasoning={"effort": "low"}, max_output_tokens=1100
                 )
                 finish = True
+                timeout, budget_failure = take_budget()
+                if budget_failure:
+                    failure = budget_failure
+                    break
                 try:
                     response, used = assistant.bookmark_response(
-                        saved, db, job, payload, estimate_tokens(payload)
+                        saved, db, job, payload, estimate_tokens(payload), timeout=timeout
                     )
                 except ValueError as error:
                     failure = str(error)
@@ -960,9 +993,13 @@ def explore(
         if estimated > limit_tokens:
             failure = "The bookmark review reached its context limit."
             break
+        timeout, budget_failure = take_budget()
+        if budget_failure:
+            failure = budget_failure
+            break
         try:
             message, used = assistant.bookmark_response(
-                saved, db, job, payload, estimated
+                saved, db, job, payload, estimated, timeout=timeout
             )
         except assistant.SpendingLimit as exc:
             if finish or document.reviewed is not None:
@@ -976,9 +1013,13 @@ def explore(
             )
             finish = True
             payload = chat_payload(config, messages, finish)
+            timeout, budget_failure = take_budget()
+            if budget_failure:
+                failure = budget_failure
+                break
             try:
                 message, used = assistant.bookmark_response(
-                    saved, db, job, payload, estimate_tokens(payload)
+                    saved, db, job, payload, estimate_tokens(payload), timeout=timeout
                 )
             except ValueError as error:
                 failure = str(error)
@@ -1011,7 +1052,6 @@ def explore(
             except ValueError:
                 failure = "Provider returned no valid bookmark plan."
             break
-        images = []
         images = []
         outcomes = {}
         read_calls = []
