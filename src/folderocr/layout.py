@@ -4,7 +4,7 @@ import io
 import math
 
 import pymupdf as fitz
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 
 def first_cover_is_preferred(open_page, last):
@@ -73,6 +73,90 @@ def bookmark_crops(doc, targets):
             pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
             image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             sheet.paste(image, ((width - pix.width) // 2, i * height + at))
+    data = io.BytesIO()
+    sheet.save(data, "PNG")
+    return data.getvalue()
+
+
+def bookmark_overview(doc, pages):
+    """Show full scanned pages at a readable size, with explicit PDF page labels."""
+    turns = pages if isinstance(pages, dict) else {}
+    if len(pages) == 1:
+        columns, width, height = 1, 820, 1050
+    elif turns:
+        columns, width, height = 2, 525, 720
+    else:
+        columns, width, height = (2, 500, 680) if len(pages) <= 4 else (3, 390, 545)
+    sheet = Image.new(
+        "RGB", (columns * width, math.ceil(len(pages) / columns) * height), "#f3f2f4"
+    )
+    draw = ImageDraw.Draw(sheet)
+    for i, number in enumerate(pages):
+        page = doc[number - 1]
+        turn = turns.get(number, 0)
+        w, h = page.rect.width, page.rect.height
+        if turn % 2:
+            w, h = h, w
+        zoom = min((width - 16) / w, (height - 34) / h)
+        pix = page.get_pixmap(
+            matrix=fitz.Matrix(zoom, zoom).prerotate(-90 * turn), alpha=False
+        )
+        x, y = i % columns * width, i // columns * height
+        draw.text((x + 8, y + 4), f"PDF {number}", fill="#26182a", font_size=19)
+        sheet.paste(
+            Image.frombytes("RGB", (pix.width, pix.height), pix.samples),
+            (x + (width - pix.width) // 2, y + 28),
+        )
+    data = io.BytesIO()
+    sheet.save(data, "PNG")
+    return data.getvalue()
+
+
+def bookmark_region(doc, number, box, clockwise):
+    """Render a labeled detail from normalized coordinates on the displayed page."""
+    page = doc[number - 1]
+    rect = page.rect
+    x0, y0, x1, y1 = box
+    clip = fitz.Rect(rect.x0 + x0 * rect.width, rect.y0 + y0 * rect.height,
+                     rect.x0 + x1 * rect.width, rect.y0 + y1 * rect.height)
+    scale = 1450 / max(clip.width, clip.height)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale).prerotate(clockwise), clip=clip, alpha=False)
+    detail = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    sheet = Image.new("RGB", (detail.width, detail.height + 28), "white")
+    ImageDraw.Draw(sheet).text((6, 4), f"PDF {number} · selected detail", fill="#301630", font_size=16)
+    sheet.paste(detail, (0, 28))
+    data = io.BytesIO()
+    sheet.save(data, "PNG")
+    return data.getvalue()
+
+
+def drawing_title_crops(doc, rotations):
+    """Render the lower title blocks after correcting their reading direction."""
+    width, height = 860, 255
+    sheet = Image.new("RGB", (width, height * len(rotations)), "white")
+    draw = ImageDraw.Draw(sheet)
+    for i, (number, turns) in enumerate(sorted(rotations.items())):
+        page = doc[number - 1]
+        box = page.rect
+        # The lower-right title box in reading coordinates can be on any of
+        # the four edges of a scan. Crop before rendering to limit memory.
+        edge = .76 if len(rotations) == 1 else .80
+        relative = ((.53, edge, 1, 1), (0, .53, 1 - edge, 1), (0, 0, .47, 1 - edge), (edge, 0, 1, .47))[turns]
+        x0, y0, x1, y1 = relative
+        clip = fitz.Rect(
+            box.x0 + x0 * box.width, box.y0 + y0 * box.height,
+            box.x0 + x1 * box.width, box.y0 + y1 * box.height,
+        )
+        scale = 1550 / max(clip.width, clip.height)
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
+        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        image = image.rotate(turns * 90, expand=True)
+        if len(rotations) == 1:
+            image = ImageOps.autocontrast(image.convert("L"), cutoff=1).convert("RGB")
+        image.thumbnail((width - 16, height - 28))
+        y = i * height
+        draw.text((9, y + 3), f"PDF {number}", fill="#26182a", font_size=19)
+        sheet.paste(image, (8, y + 25))
     data = io.BytesIO()
     sheet.save(data, "PNG")
     return data.getvalue()

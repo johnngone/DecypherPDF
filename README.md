@@ -8,7 +8,7 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
-The [v0.6.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.6.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.6.0`.
+The [v0.7.0 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.7.0) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.7.0`.
 
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
@@ -39,7 +39,7 @@ The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVI
 2. Open **Docker → Add Container**, select **decypherpdf**, and set a free host port for container port `8080`.
 3. Set all four folder mappings shown above and click **Apply**.
 
-To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.6.0`. Keep the existing port and folder mappings.
+To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.7.0`. Keep the existing port and folder mappings.
 
 ## Scan and review
 
@@ -61,7 +61,9 @@ Open **Settings → Assistant** and turn on **Enable AI**. Pick a provider prese
 
 Presets cover Ollama, OpenAI, DeepSeek and OpenRouter. Check model availability, tool support and pricing for your account. Enter your own per-million-token rates and document and monthly spending limits. Estimates are local safeguards and can differ from provider billing. Set provider-side limits as well.
 
-Automatic investigation sends a small set of OCR excerpts and findings after local checks when there are warnings or an outline needs investigation. Document chat can send notes, headings, recent messages, OCR text and search results. Cloud images require both a settings opt-in and a per-message selection. Use Offline mode to disable model requests. Only configure endpoints you trust. The provider key is stored in a private server file in the data mount, outside the processing settings export. Protect the data mount and its backups. Use HTTPS on the network when transmitting passwords or provider keys.
+The **OpenAI** preset uses `gpt-6.2-sol`. Enter an API key for a billed OpenAI project and leave automatic investigation enabled to use it for bookmarks. Sol starts with local OCR and layout cues, then can search headings, inspect neighboring pages, and revise an outline after validating its links. Turn on cloud image sharing to let automatic bookmark review request page images, contact sheets, and detail crops. Authored PDF bookmarks are preserved. Each request counts toward the assistant's spending limits. The job keeps the local outline or a validated draft if review stops early.
+
+Automatic investigation can also send a small set of OCR excerpts and findings after local checks. Document chat can send notes, headings, recent messages, OCR text and search results. Images in chat require both the cloud settings opt-in and a per-message selection. Use Offline mode to disable model requests. Only configure endpoints you trust. The provider key is stored in a private server file in the data mount, outside the processing settings export. Protect the data mount and its backups. Use HTTPS on the network when transmitting passwords or provider keys.
 
 The model may propose a structured edit or inspect text. Simple commands for a single page can immediately update the draft. Other changes require review. File operations are confined to managed documents. The model cannot run arbitrary commands or publish a draft. Log and preview cleanup requires a separate confirmation, whether requested through chat or **Settings → Storage**.
 

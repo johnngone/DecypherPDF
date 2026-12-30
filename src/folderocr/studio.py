@@ -154,6 +154,14 @@ def install(app, service, get_job, original, lock):
                 "models": models,
                 "message": "Connected. Choose an available model.",
             }
+        if ai.uses_openai_sol(candidate["config"]):
+            response = ai.request(candidate, "responses", dict(
+                model=config.model, input="Reply OK.", reasoning={"effort": "low"},
+                max_output_tokens=256, store=False,
+            ))
+            if response.get("status") != "completed":
+                raise ValueError("OpenAI did not complete the Responses API connection test.")
+            return {"models": models, "message": "Connection and model verified."}
         payload = dict(
             model=config.model, messages=[dict(role="user", content="Reply OK.")]
         )

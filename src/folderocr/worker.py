@@ -702,7 +702,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 warnings.append("Original table of contents could not be read")
             outline = source_outline
             if analysis:
-                from .layout import bookmark_crops
+                from .layout import bookmark_crops, bookmark_overview, bookmark_region, drawing_title_crops
                 from .navigation import assist
                 from .smart import bundle_navigation, reading_records
 
@@ -717,6 +717,9 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                         paths, db, job, list(reading_records(records, features)),
                         features, local, check_work,
                         image_for=lambda targets: bookmark_crops(doc, targets),
+                        overview_for=lambda pages: bookmark_overview(doc, pages),
+                        drawing_for=lambda rotations: drawing_title_crops(doc, rotations),
+                        region_for=lambda number, box, clockwise: bookmark_region(doc, number, box, clockwise),
                     )
                     if suggestions:
                         analysis["bookmark_review"] = suggestions

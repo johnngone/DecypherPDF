@@ -346,7 +346,7 @@ async function settings(tab = 0) {
         "number",
       ) +
       field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
-    "<b>DecypherPDF · 0.6.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
+    "<b>DecypherPDF · 0.7.0</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
       field("pass", "Set or change application password", "", "password") +
       (assistant.password
         ? check("removePass", "Remove password", false) +
@@ -391,12 +391,12 @@ function preset(i) {
   ][i];
   $("model").value = [
     "qwen3.5:9b",
-    "gpt-4.1-mini",
+    "gpt-6.2-sol",
     "deepseek-flash",
     "openai/gpt-4.1-mini",
   ][i];
-  $("rateIn").value = [0, 0.1, 0.3, 0.1][i];
-  $("rateOut").value = [0, 0.5, 1.2, 0.5][i];
+  $("rateIn").value = [0, 2, 0.3, 0.1][i];
+  $("rateOut").value = [0, 10, 1.2, 0.5][i];
 }
 function assistantSetup() {
   const payload = {

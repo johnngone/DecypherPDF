@@ -1,3 +1,11 @@
+# DecypherPDF 0.7.0
+
+- Recover bookmark hierarchies from printed contents, drawing and sheet groups, numbered headings, and piece-list continuations before asking a provider for help.
+- Add a bounded provider chooser for OpenAI-compatible and local models. Models select verified candidate IDs instead of inventing titles or pages; each PDF is capped at 32 calls and 300 seconds, including crop reads.
+- Add measured candidate evidence for front matter, body headings, figure titles, diagram blocks, title-block crops, and TOC-linked pages. Reject unsupported, duplicate, mistimed, and caption-only selections.
+- Add the OpenAI Sol bookmark route with Responses API tools, spending limits, and page overview/region images. Authored bookmarks and existing deterministic outlines are preserved.
+- Extend bookmark, recovery, evidence, structure, assistant routing, and budget tests.
+
 # DecypherPDF 0.6.0
 
 - Build nested bookmarks from printed contents, procedure indexes, and job-numbered inspection sheets. Verify physical page destinations before linking.
