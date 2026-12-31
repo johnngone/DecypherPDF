@@ -47,16 +47,33 @@ def page(title):
     }
 
 
-def proposal(key, title, n, evidence, parent=None):
+def proposal(key, title, n, evidence, parent=None, role="section"):
     return dict(
         id=key,
         parent_id=parent,
         page=n,
         title=title,
-        role="section",
+        role=role,
         quote=title,
         evidence=evidence,
     )
+
+
+def dense_page(title="Page", rows=36):
+    lines = []
+    for index in range(rows):
+        text = (
+            f"{title} line {index} "
+            + "workshop inspection detail " * 12
+        ).strip()
+        y = 20 + index * 9
+        lines.append(
+            {
+                "text": text,
+                "quad": [[20, y], [285, y], [285, y + 7], [20, y + 7]],
+            }
+        )
+    return {"size_pt": [300, 400], "lines": lines}
 
 
 def response(*items):
@@ -1598,3 +1615,803 @@ def test_worker_writes_verified_sol_navigation(paths, monkeypatch):
         assert len(doc) == len(TITLES)
         assert doc.get_toc() == [[1, TITLES[1], 2], [2, TITLES[2], 3]]
         assert TITLES[2] in doc[2].get_text()
+
+
+def test_bound_tool_result_keeps_structural_fields_and_valid_json():
+    from folderocr import bookmark_agent
+
+    data = {
+        "pages": [
+            {
+                "page": 1,
+                "evidence": "E1",
+                "headings": ["Heading"],
+                "ocr": [[0.1, 0.1, "Heading"]]
+                + [
+                    [0.1, 0.11, f"body line {index} " + "detail " * 30]
+                    for index in range(40)
+                ],
+            }
+        ],
+        "images": False,
+    }
+    bounded = bookmark_agent.bound_tool_result("inspect_pages", data, 220)
+    assert bookmark_agent._json_tokens(bounded) <= 220
+    detail = bounded["pages"][0]
+    assert detail["page"] == 1 and detail["evidence"] == "E1"
+    assert detail["ocr_truncated"] is True
+    assert detail["ocr_total_lines"] == 41
+    assert any("Heading" in row[2] for row in detail["ocr"])
+    assert json.loads(json.dumps(bounded)) == bounded
+    omitted = bookmark_agent.bound_tool_result("inspect_pages", data, 1)
+    assert omitted["truncated"] is True
+    assert "omitted" in omitted["error"].lower()
+
+
+def test_bounded_observations_match_the_sent_ocr_and_image_state():
+    from folderocr import bookmark_agent
+
+    record = dense_page("Inspection", rows=30)
+    records = [record]
+    features = [{"kind": "text"}]
+    scanned = navigation.scan(records, features)
+    document = bookmark_agent.Document(
+        records,
+        features,
+        [],
+        scanned,
+        lambda pages: b"image",
+        None,
+    )
+    full, image = document.dispatch(
+        "inspect_pages", {"pages": [1], "images": True}
+    )
+    assert image == b"image"
+    original = document.observations["E1"]
+    assert len(original.lines) == len(full["pages"][0]["ocr"])
+    bounded = bookmark_agent.bound_tool_result("inspect_pages", full, 180)
+    assert len(bounded["pages"][0]["ocr"]) < len(full["pages"][0]["ocr"])
+    document.sync_bound_result(full, bounded, False)
+    observation = document.observations["E1"]
+    assert observation.image is None
+    assert len(observation.lines) == len(bounded["pages"][0]["ocr"])
+    shown = [
+        [round(line.x, 2), round(line.y, 2), navigation.excerpt(line.text)]
+        for line in observation.lines
+    ]
+    assert shown == bounded["pages"][0]["ocr"]
+
+
+def test_chat_history_is_append_only_with_bounded_outputs_and_images(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [dense_page(f"Page {index}") for index in range(3)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    snapshots = []
+    payloads = []
+
+    def mock_request(saved, route, payload):
+        payloads.append(payload)
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            assert payload["tools"]
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [1, 2, 3], "images": True}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "append-only"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        lambda pages: b"image",
+        None,
+    )
+    assert len(snapshots) == 2
+    first, second = snapshots
+    assert second[: len(first)] == first
+    tool_messages = [m for m in second if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    data = json.loads(tool_messages[0]["content"])
+    assert [row["page"] for row in data["pages"]] == [1, 2, 3]
+    assert [row["evidence"] for row in data["pages"]] == ["E1", "E2", "E3"]
+    assert any(row.get("ocr_truncated") for row in data["pages"])
+    assert any(
+        isinstance(message.get("content"), list)
+        and any(
+            part.get("type") == "image_url"
+            for part in message["content"]
+            if isinstance(part, dict)
+        )
+        for message in second
+    )
+    assert result["status"] == "skipped"
+
+
+def test_chat_finalizes_near_context_limit_without_rewriting_prefix(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Small manual")]
+    features = [{}]
+    scanned = navigation.scan(records, features)
+    limits = [10**9]
+    snapshots = []
+    payloads = []
+
+    def limit_for(config):
+        return limits[0]
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        payloads.append(json.loads(json.dumps(payload)))
+        if len(snapshots) == 1:
+            base = bookmark_agent.estimate_tokens(payload)
+            limits[0] = base + 800
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps(
+                                            {
+                                                "query": "Missing",
+                                                "first": 1,
+                                                "last": 1,
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        assert "tools" not in payload
+        assert payload["response_format"] == {"type": "json_object"}
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(bookmark_agent, "_chat_limit_tokens", limit_for)
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "finalize"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    assert len(payloads) == 2
+    assert snapshots[1][: len(snapshots[0])] == snapshots[0]
+    assert payloads[1]["messages"][-1]["content"] == bookmark_agent.FINISH_PROMPT
+    assert result["status"] == "skipped"
+
+
+def test_chat_falls_back_preserving_local_outline_when_context_cannot_fit(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Only Page")]
+    features = [{}]
+    local = [[1, "Only Page", 1]]
+    scanned = navigation.scan(records, features)
+    monkeypatch.setattr(bookmark_agent, "_chat_limit_tokens", lambda config: 10)
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: pytest.fail("Context limit must prevent the request"),
+    )
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "context-fallback"},
+        records,
+        features,
+        local,
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    assert result["status"] == "unavailable"
+    assert result["outline"] == local
+    assert "context limit" in result["message"]
+
+
+def test_search_reports_scanned_range_hits_and_progress_stops():
+    from folderocr import bookmark_agent
+
+    records = [page("Target Heading") for _ in range(40)]
+    features = [{} for _ in records]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    result = document.search("Target", None, None)
+    assert result["first"] == 1 and result["last"] == 40
+    assert result["scanned_range"] == [1, 40]
+    assert result["scanned_pages"] == 40
+    assert result["matches"] == 40
+    assert result["returned"] == bookmark_agent.SEARCH_HIT_LIMIT
+    assert result["truncated"] is True
+    assert len(result["pages"]) == bookmark_agent.SEARCH_HIT_LIMIT
+
+    calls = []
+
+    def progress():
+        calls.append(1)
+        return len(calls) < 2
+
+    partial = document.search("Target", 1, 40, progress=progress)
+    assert partial["scanned_range"] == [1, 16]
+    assert partial["scanned_pages"] == 16
+    assert partial["stopped"] == "time limit"
+    assert partial["truncated"] is True
+
+    def cancel():
+        raise RuntimeError("cancel requested")
+
+    with pytest.raises(RuntimeError, match="cancel requested"):
+        document.search("Target", 1, 40, progress=cancel)
+
+
+def test_search_budget_covers_default_ranges_over_256_pages(paths, db, monkeypatch):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Target Heading") for _ in range(300)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    snapshots = []
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "search-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps({"query": "Target"}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "oversized-search"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    tool_messages = [m for m in snapshots[1] if m.get("role") == "tool"]
+    error = json.loads(tool_messages[0]["content"])["error"]
+    assert "1-300" in error and "256" in error
+    assert "1-256" in error and "257-300" in error
+    assert result["status"] == "skipped"
+
+
+def test_mixed_search_batch_uses_separate_budget_and_marks_hits_truncated(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Target Heading") for _ in range(200)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    snapshots = []
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "inspect-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [1, 2], "images": False}
+                                        ),
+                                    },
+                                },
+                                {
+                                    "id": "search-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps(
+                                            {
+                                                "query": "Target",
+                                                "first": 1,
+                                                "last": 150,
+                                            }
+                                        ),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "mixed-search"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    tools = [
+        json.loads(message["content"])
+        for message in snapshots[1]
+        if message.get("role") == "tool"
+    ]
+    assert [row["page"] for row in tools[0]["pages"]] == [1, 2]
+    search = tools[1]
+    assert search["first"] == 1 and search["last"] == 150
+    assert search["scanned_range"] == [1, 150]
+    assert search["scanned_pages"] == 150
+    assert search["matches"] == 150
+    assert search["returned"] == 16
+    assert search["truncated"] is True
+
+
+def test_batch_search_allowance_is_shared_within_the_turn(paths, db, monkeypatch):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Target Heading") for _ in range(200)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    snapshots = []
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "search-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps(
+                                            {
+                                                "query": "Target",
+                                                "first": 1,
+                                                "last": 150,
+                                            }
+                                        ),
+                                    },
+                                },
+                                {
+                                    "id": "search-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps(
+                                            {
+                                                "query": "Target",
+                                                "first": 1,
+                                                "last": 150,
+                                            }
+                                        ),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "batch-search"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    tools = [
+        json.loads(message["content"])
+        for message in snapshots[1]
+        if message.get("role") == "tool"
+    ]
+    assert tools[0]["scanned_pages"] == 150
+    error = tools[1]["error"]
+    assert "only 106 pages remain" in error
+    assert "Search 1-106" in error and "then 107-150" in error
+
+
+def test_sparse_outline_keeps_front_cover_and_one_body_section():
+    from folderocr import bookmark_agent
+
+    records = [
+        {"size_pt": [300, 400], "lines": [{"text": "Manual Cover", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+        {"size_pt": [300, 400], "lines": [{"text": "Bearing Removal", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+        {"size_pt": [300, 400], "lines": [{"text": "Other Page", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+    ]
+    features = [{"kind": "cover"}, {}, {}]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    document.observe(1, document.lines[0], [], None)
+    document.observe(2, document.lines[1], [], None)
+    plan = {
+        "decision": "generate",
+        "bookmarks": [
+            proposal("cover", "Manual Cover", 1, ["E1"], role="cover"),
+            proposal("section", "Bearing Removal", 2, ["E2"]),
+        ],
+        "unresolved": [],
+        "reparent": [],
+    }
+    outline, issues = document.verify(plan)
+    assert outline == [
+        [1, "Manual Cover", 1],
+        [1, "Bearing Removal", 2],
+    ]
+    assert issues == []
+
+
+def test_sparse_outline_rejects_weak_or_wrong_role_combinations():
+    from folderocr import bookmark_agent
+
+    def document_for(titles, features):
+        records = [
+            {
+                "size_pt": [300, 400],
+                "lines": [
+                    {
+                        "text": title,
+                        "quad": [[30, 30], [250, 30], [250, 45], [30, 45]],
+                    }
+                ],
+            }
+            for title in titles
+        ]
+        doc = bookmark_agent.Document(
+            records,
+            features,
+            [],
+            navigation.scan(records, features),
+            None,
+            None,
+        )
+        for n in range(1, len(records) + 1):
+            doc.observe(n, doc.lines[n - 1], [], None)
+        return doc
+
+    def plan(rows):
+        return {
+            "decision": "generate",
+            "bookmarks": rows,
+            "unresolved": [],
+            "reparent": [],
+        }
+
+    cover = proposal("cover", "Manual Cover", 1, ["E1"], role="cover")
+    subsection_doc = document_for(
+        ["Manual Cover", "Subsection Only"], [{"kind": "cover"}, {}]
+    )
+    assert (
+        subsection_doc.verify(
+            plan(
+                [
+                    cover,
+                    proposal(
+                        "sub", "Subsection Only", 2, ["E2"], role="subsection"
+                    ),
+                ]
+            )
+        )[0]
+        == []
+    )
+    group_doc = document_for(
+        ["Manual Cover", "Inferred Group"], [{"kind": "cover"}, {}]
+    )
+    assert (
+        group_doc.verify(
+            plan(
+                [
+                    cover,
+                    proposal("group", "Inferred Group", 2, ["E2"], role="group"),
+                ]
+            )
+        )[0]
+        == []
+    )
+    back_doc = document_for(
+        ["Manual Cover", "Body Section", "Back Cover"],
+        [{"kind": "cover"}, {}, {"kind": "cover"}],
+    )
+    back = proposal("back", "Back Cover", 3, ["E3"], role="cover")
+    section = proposal("sec", "Body Section", 2, ["E2"])
+    assert back_doc.verify(plan([back, section]))[0] == []
+
+    front_only = document_for(
+        ["Manual Cover", "Contents"], [{"kind": "cover"}, {}]
+    )
+    assert (
+        front_only.verify(
+            plan(
+                [
+                    cover,
+                    proposal("contents", "Contents", 2, ["E2"], role="contents"),
+                ]
+            )
+        )[0]
+        == []
+    )
+
+
+def test_sparse_outline_preserves_needs_review_warnings():
+    from folderocr import bookmark_agent
+
+    records = [
+        {"size_pt": [300, 400], "lines": [{"text": "Manual Cover", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+        {"size_pt": [300, 400], "lines": [{"text": "Bearing Removal", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+        {"size_pt": [300, 400], "lines": [{"text": "Unsupported", "quad": [[30, 30], [250, 30], [250, 45], [30, 45]]}]},
+    ]
+    features = [{"kind": "cover"}, {}, {}]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    document.observe(1, document.lines[0], [], None)
+    document.observe(2, document.lines[1], [], None)
+    outline, issues = document.verify(
+        {
+            "decision": "generate",
+            "bookmarks": [
+                proposal("cover", "Manual Cover", 1, ["E1"], role="cover"),
+                proposal("section", "Bearing Removal", 2, ["E2"]),
+                proposal("missing", "Unsupported", 3, ["E99"]),
+            ],
+            "unresolved": [],
+            "reparent": [],
+        }
+    )
+    assert outline == [
+        [1, "Manual Cover", 1],
+        [1, "Bearing Removal", 2],
+    ]
+    assert issues == [[1, "Unsupported", 3]]

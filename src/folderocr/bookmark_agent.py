@@ -1,6 +1,7 @@
 """Interactive, read-only document inspection for automatic bookmark generation."""
 
 import base64
+import copy
 import json
 import math
 import re
@@ -19,6 +20,20 @@ MAX_BATCH_CALLS = 3
 MAX_BATCH_PAGES = 16
 MAX_BATCH_IMAGE_PAGES = 8
 MAX_BATCH_IMAGES = 2
+MAX_SEARCH_PAGES_PER_TURN = 256
+SEARCH_HIT_LIMIT = 16
+CHAT_LIMIT_LOCAL = 24_000
+CHAT_LIMIT_CLOUD = 60_000
+FINALIZATION_RESERVE_TOKENS = 900
+MIN_TOOL_RESULT_TOKENS = 180
+TOOL_OUTPUT_TOKEN_CAP = 3200
+SOL_TOOL_OUTPUT_CAP = 7000
+IMAGE_ESTIMATE_TOKENS = 3600
+TOOL_MESSAGE_OVERHEAD_TOKENS = 24
+
+
+class ToolBudgetError(ValueError):
+    pass
 ROLES = (
     "cover",
     "front_matter",
@@ -349,14 +364,28 @@ class Document:
             for n in pages
         ]
 
-    def search(self, query, first, last):
-        first = self.page(1 if first is None else first)
-        last = self.page(self.length if last is None else last)
-        key = heading_key(query[:150])
+    def search_span(self, args):
+        first = self.page(1 if args.get("first") is None else args.get("first"))
+        last = self.page(self.length if args.get("last") is None else args.get("last"))
+        query = args.get("query")
+        key = heading_key(query[:150]) if isinstance(query, str) else ""
         if not key or first > last:
             raise ValueError("Provide a search term and an ordered page range.")
+        return first, last, last - first + 1
+
+    def search(self, query, first, last, progress=None):
+        first, last, requested = self.search_span(
+            {"query": query, "first": first, "last": last}
+        )
+        key = heading_key(query[:150])
         hits = []
+        scanned = 0
+        stopped = None
         for n in range(first, last + 1):
+            if progress and (n - first) % 16 == 0 and not progress():
+                stopped = "time limit"
+                break
+            scanned += 1
             for line in self.lines[n - 1]:
                 value = heading_key(line.text)
                 if f" {key} " in f" {value} ":
@@ -369,7 +398,22 @@ class Document:
                         )
                     )
                     break
-        return {"matches": len(hits), "pages": hits[:16]}
+        page_hits = hits[:SEARCH_HIT_LIMIT]
+        scanned_last = first + scanned - 1 if scanned else None
+        result = {
+            "query": query,
+            "first": first,
+            "last": last,
+            "scanned_range": [first, scanned_last] if scanned else None,
+            "scanned_pages": scanned,
+            "matches": len(hits),
+            "returned": len(page_hits),
+            "truncated": scanned < requested or len(hits) > len(page_hits),
+            "pages": page_hits,
+        }
+        if stopped:
+            result["stopped"] = stopped
+        return result
 
     def observe(self, n, lines, headings, image=None):
         key = f"E{len(self.observations) + 1}"
@@ -385,9 +429,9 @@ class Document:
             ],
         )
 
-    def dispatch(self, name, args):
+    def dispatch(self, name, args, progress=None):
         if name == "search_pages":
-            return self.search(**args), None
+            return self.search(**args, progress=progress), None
         if name == "page_map":
             first, count, step = args["first"], args["count"], args["step"]
             first = self.page(first)
@@ -462,6 +506,63 @@ class Document:
                 "issues": issues[:40],
             }, None
         raise ValueError("Choose an available inspection or outline-review tool.")
+
+    def sync_bound_result(self, full, bounded, keep_image):
+        details = []
+        if isinstance(full, dict):
+            if isinstance(full.get("pages"), list):
+                details.extend(
+                    item
+                    for item in full["pages"]
+                    if isinstance(item, dict) and item.get("evidence")
+                )
+            if isinstance(full.get("region"), dict) and full["region"].get("evidence"):
+                details.append(full["region"])
+        shown = {}
+        if isinstance(bounded, dict):
+            if isinstance(bounded.get("pages"), list):
+                shown.update(
+                    {
+                        item["evidence"]: item
+                        for item in bounded["pages"]
+                        if isinstance(item, dict)
+                        and item.get("evidence") in self.observations
+                    }
+                )
+            if (
+                isinstance(bounded.get("region"), dict)
+                and bounded["region"].get("evidence") in self.observations
+            ):
+                shown[bounded["region"]["evidence"]] = bounded["region"]
+        for detail in details:
+            key = detail.get("evidence")
+            if key not in self.observations:
+                continue
+            if key not in shown:
+                del self.observations[key]
+                continue
+            old = self.observations[key]
+            lines = []
+            cursor = 0
+            original = list(old.lines)
+            ocr = shown[key].get("ocr")
+            for row in ocr if isinstance(ocr, list) else []:
+                if not (isinstance(row, list) and len(row) >= 3):
+                    continue
+                target = (row[0], row[1], row[2])
+                while cursor < len(original):
+                    line = original[cursor]
+                    cursor += 1
+                    if (
+                        round(line.x, 2),
+                        round(line.y, 2),
+                        navigation.excerpt(line.text),
+                    ) == target:
+                        lines.append(line)
+                        break
+            self.observations[key] = Observation(
+                old.page, tuple(lines), old.image if keep_image else None
+            )
 
     def supported(self, page, title, quote, role, refs):
         observations = [
@@ -646,7 +747,7 @@ class Document:
                 del nodes[key]
                 issues.append([1, title, n])
             else:
-                added.append(role)
+                added.append((role, n))
         self.revise_parents(changes, nodes, issues)
         for item in uncertainties[:50]:
             if (
@@ -657,11 +758,18 @@ class Document:
                 title = item.get("title")
                 if isinstance(title, str) and 3 <= len(title) <= 150:
                     issues.append([1, " ".join(title.split()), n])
-        if (
-            not self.local
-            and sum(role not in {"cover", "contents", "front_matter"} for role in added)
-            < 2
-        ):
+        body = [
+            role
+            for role, _ in added
+            if role not in {"cover", "contents", "front_matter"}
+        ]
+        sparse = (
+            any(role == "cover" and page == 1 for role, page in added)
+            and any(
+                role == "section" and page != 1 for role, page in added
+            )
+        )
+        if not self.local and len(body) < 2 and not sparse:
             return self.local, issues
         return ordered_outline(nodes) or self.local, issues
 
@@ -709,7 +817,7 @@ def estimate_tokens(value):
     if isinstance(value, dict):
         kind = value.get("type")
         if (isinstance(kind, str) and kind in {"input_image", "image_url"}) or "image_url" in value:
-            return 3600
+            return IMAGE_ESTIMATE_TOKENS
         if kind == "reasoning":
             return 500
         return 8 + sum(estimate_tokens(part) for part in value.values())
@@ -820,32 +928,137 @@ def chat_call(call, index):
     )
 
 
-def compact_chat_messages(messages):
-    """Drop old rendered images and trim old tool text to keep the chat context bounded."""
-    changed = False
-    for index, message in enumerate(messages):
-        if index <= 1:
+def _json_tokens(value):
+    return math.ceil(len(json.dumps(value, ensure_ascii=False).encode()) / 3)
+
+
+def _shrink_ocr_detail(detail):
+    ocr = detail.get("ocr")
+    if not isinstance(ocr, list) or len(ocr) <= 1:
+        return False
+    headings = [
+        heading_key(item)
+        for item in detail.get("headings", ())
+        if isinstance(item, str)
+    ]
+
+    def is_heading(row):
+        if not (isinstance(row, list) and len(row) >= 3 and isinstance(row[2], str)):
+            return False
+        key = heading_key(row[2])
+        return any(
+            key and (key == heading or f" {key} " in f" {heading} ")
+            for heading in headings
+        )
+
+    detail.setdefault("ocr_total_lines", len(ocr))
+    for index in range(len(ocr) - 1, -1, -1):
+        if not is_heading(ocr[index]):
+            del ocr[index]
+            detail["ocr_truncated"] = True
+            return True
+    del ocr[-1]
+    detail["ocr_truncated"] = True
+    return True
+
+
+def _shrink_observed(data):
+    details = []
+    if isinstance(data.get("pages"), list):
+        details.extend(
+            item
+            for item in data["pages"]
+            if isinstance(item, dict) and isinstance(item.get("ocr"), list)
+        )
+    if isinstance(data.get("region"), dict) and isinstance(
+        data["region"].get("ocr"), list
+    ):
+        details.append(data["region"])
+    candidates = [item for item in details if len(item["ocr"]) > 1]
+    if not candidates:
+        return False
+    return _shrink_ocr_detail(max(candidates, key=lambda item: len(item["ocr"])))
+
+
+def _shrink_page_map(data):
+    pages = data.get("pages")
+    if not isinstance(pages, list):
+        return False
+    for page in pages:
+        if not isinstance(page, dict):
             continue
-        content = message.get("content")
-        if isinstance(content, list) and any(
-            isinstance(part, dict) and part.get("type") == "image_url"
-            for part in content
-        ):
-            messages[index] = dict(
-                message,
-                content="[Earlier rendered image omitted to fit context. Its OCR tool result remains valid.]",
-            )
-            changed = True
-    if not changed:
-        for index, message in enumerate(messages[:-4]):
-            if message.get("role") == "tool" and isinstance(content := message.get("content"), str):
-                if len(content) > 700:
-                    messages[index] = dict(
-                        message,
-                        content=content[:700] + " ... [truncated to save context]",
-                    )
-                    changed = True
-    return changed
+        rows = page.get("contents_rows")
+        if isinstance(rows, list) and rows:
+            rows.pop()
+            page["more_contents_rows"] = True
+            page["contents_rows_truncated"] = True
+            return True
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        anchors = page.get("anchors")
+        if isinstance(anchors, list) and len(anchors) > 1:
+            anchors.pop()
+            page["anchors_truncated"] = True
+            return True
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        headings = page.get("headings")
+        if isinstance(headings, list) and len(headings) > 1:
+            headings.pop()
+            page["headings_truncated"] = True
+            return True
+    return False
+
+
+def _shrink_search(data):
+    pages = data.get("pages")
+    if isinstance(pages, list) and pages:
+        pages.pop()
+        data["returned"] = len(pages)
+        data["truncated"] = True
+        return True
+    return False
+
+
+def _shrink_review(data):
+    links = data.get("new_links")
+    if isinstance(links, list) and links:
+        links.pop()
+        data["new_links_truncated"] = True
+        return True
+    issues = data.get("issues")
+    if isinstance(issues, list) and len(issues) > 1:
+        issues.pop()
+        data["issues_truncated"] = True
+        return True
+    return False
+
+
+def bound_tool_result(name, data, max_tokens):
+    if not isinstance(data, dict) or _json_tokens(data) <= max_tokens:
+        return data
+    data = copy.deepcopy(data)
+    shrink = {
+        "inspect_pages": _shrink_observed,
+        "inspect_region": _shrink_observed,
+        "page_map": _shrink_page_map,
+        "search_pages": _shrink_search,
+        "review_outline": _shrink_review,
+    }.get(name)
+    while shrink and _json_tokens(data) > max_tokens and shrink(data):
+        pass
+    if _json_tokens(data) > max_tokens:
+        return {
+            "error": "Tool result omitted to preserve context for finalization.",
+            "truncated": True,
+        }
+    return data
+
+
+def _chat_limit_tokens(config):
+    return CHAT_LIMIT_LOCAL if config.get("mode") == "local" else CHAT_LIMIT_CLOUD
 
 
 def explore(
@@ -940,10 +1153,38 @@ def explore(
         except ValueError as error:
             return None, f"Provider returned an invalid bookmark plan: {error}", False
 
+    def tool_progress():
+        check()
+        return time.monotonic() < deadline
+
+    def run_tool(name, args, search_left):
+        if name != "search_pages":
+            return (*document.dispatch(name, args), search_left)
+        first, last, pages = document.search_span(args)
+        if pages > search_left:
+            if search_left <= 0:
+                raise ToolBudgetError(
+                    "Search scan allowance for this turn is exhausted "
+                    f"({MAX_SEARCH_PAGES_PER_TURN} pages)."
+                )
+            allowed_last = min(last, first + search_left - 1)
+            message = (
+                f"Search range {first}-{last} scans {pages} pages, but only "
+                f"{search_left} pages remain in this turn's "
+                f"{MAX_SEARCH_PAGES_PER_TURN}-page search allowance. "
+                f"Search {first}-{allowed_last}"
+            )
+            if allowed_last < last:
+                message += f", then {allowed_last + 1}-{last}"
+            raise ToolBudgetError(message + ".")
+        data, image = document.dispatch(name, args, progress=tool_progress)
+        return data, image, max(0, search_left - data.get("scanned_pages", pages))
+
+    force_finish = False
     reminder_turn = max(0, round_count - 4)
     for turn in range(round_count):
         check()
-        finish = turn == round_count - 1
+        finish = force_finish or turn == round_count - 1
         if round_count > 1 and turn == reminder_turn:
             reminder = (
                 "You have limited inspection turns left. Call review_outline now, "
@@ -981,6 +1222,19 @@ def explore(
                     )
                 )
             estimated = estimate_tokens(payload)
+            if (
+                not finish
+                and estimated + FINALIZATION_RESERVE_TOKENS > MAX_ESTIMATED_INPUT
+            ):
+                force_finish = True
+                finish = True
+                inputs.append(dict(role="user", content=FINISH_PROMPT))
+                payload.update(
+                    tool_choice="none",
+                    reasoning={"effort": "low"},
+                    max_output_tokens=3200,
+                )
+                estimated = estimate_tokens(payload)
             if estimated > MAX_ESTIMATED_INPUT:
                 failure = "The bookmark review reached its context limit."
                 break
@@ -1005,7 +1259,11 @@ def explore(
                 payload.update(
                     tool_choice="none", reasoning={"effort": "low"}, max_output_tokens=1100
                 )
+                force_finish = True
                 finish = True
+                if estimate_tokens(payload) > MAX_ESTIMATED_INPUT:
+                    failure = "The bookmark review reached its context limit."
+                    break
                 timeout, budget_failure = take_budget()
                 if budget_failure:
                     failure = budget_failure
@@ -1090,6 +1348,14 @@ def explore(
                     else:
                         result = value
                 break
+            remaining_tokens = max(
+                0,
+                MAX_ESTIMATED_INPUT
+                - estimate_tokens(payload)
+                - FINALIZATION_RESERVE_TOKENS
+                - TOOL_MESSAGE_OVERHEAD_TOKENS * len(calls),
+            )
+            search_left = MAX_SEARCH_PAGES_PER_TURN
             for index, call in enumerate(calls):
                 check()
                 try:
@@ -1098,7 +1364,11 @@ def explore(
                     args = json.loads(call["arguments"])
                     if not isinstance(args, dict):
                         raise ValueError("Tool arguments must be an object.")
-                    data, image = document.dispatch(call["name"], args)
+                    data, image, search_left = run_tool(
+                        call["name"], args, search_left
+                    )
+                except ToolBudgetError as error:
+                    data, image = {"error": str(error)}, None
                 except (TypeError, ValueError, KeyError):
                     data, image = (
                         {
@@ -1106,7 +1376,37 @@ def explore(
                         },
                         None,
                     )
-                inputs.append(tool_output(call["call_id"], data, image))
+                remaining_calls = len(calls) - index
+                keep_image = bool(
+                    image
+                    and remaining_tokens - IMAGE_ESTIMATE_TOKENS
+                    >= MIN_TOOL_RESULT_TOKENS * remaining_calls
+                )
+                if keep_image:
+                    remaining_tokens -= IMAGE_ESTIMATE_TOKENS
+                elif image and isinstance(data, dict):
+                    data = dict(data, images=False, image_omitted=True)
+                share = max(
+                    MIN_TOOL_RESULT_TOKENS,
+                    min(
+                        SOL_TOOL_OUTPUT_CAP,
+                        remaining_tokens
+                        - MIN_TOOL_RESULT_TOKENS * (remaining_calls - 1),
+                    ),
+                )
+                bounded = bound_tool_result(call["name"], data, share)
+                document.sync_bound_result(data, bounded, keep_image)
+                inputs.append(
+                    tool_output(
+                        call["call_id"], bounded, image if keep_image else None
+                    )
+                )
+                remaining_tokens = max(
+                    0,
+                    remaining_tokens
+                    - _json_tokens(bounded)
+                    - TOOL_MESSAGE_OVERHEAD_TOKENS,
+                )
             continue
 
         if finish:
@@ -1116,25 +1416,18 @@ def explore(
                     content=FINISH_PROMPT,
                 )
             )
-        limit_tokens = 24000 if config.get("mode") == "local" else 60000
+        limit_tokens = _chat_limit_tokens(config)
         payload = chat_payload(config, messages, finish)
         estimated = estimate_tokens(payload)
-        while estimated > limit_tokens and compact_chat_messages(messages):
-            payload = chat_payload(config, messages, finish)
-            estimated = estimate_tokens(payload)
-        if estimated > limit_tokens and not finish:
-            messages.append(
-                dict(
-                    role="user",
-                    content=FINISH_PROMPT,
-                )
-            )
+        if (
+            not finish
+            and estimated + FINALIZATION_RESERVE_TOKENS > limit_tokens
+        ):
+            force_finish = True
             finish = True
+            messages.append(dict(role="user", content=FINISH_PROMPT))
             payload = chat_payload(config, messages, finish)
             estimated = estimate_tokens(payload)
-            while estimated > limit_tokens and compact_chat_messages(messages):
-                payload = chat_payload(config, messages, finish)
-                estimated = estimate_tokens(payload)
         if estimated > limit_tokens:
             failure = "The bookmark review reached its context limit."
             break
@@ -1156,8 +1449,12 @@ def explore(
                     content=FINISH_PROMPT,
                 )
             )
+            force_finish = True
             finish = True
             payload = chat_payload(config, messages, finish)
+            if estimate_tokens(payload) > limit_tokens:
+                failure = "The bookmark review reached its context limit."
+                break
             timeout, budget_failure = take_budget()
             if budget_failure:
                 failure = budget_failure
@@ -1221,7 +1518,6 @@ def explore(
                 else:
                     result = value
             break
-        images = []
         outcomes = {}
         read_calls = []
         review_calls = []
@@ -1239,16 +1535,17 @@ def explore(
         page_budget = MAX_BATCH_PAGES
         image_page_budget = MAX_BATCH_IMAGE_PAGES
         image_budget = MAX_BATCH_IMAGES
+        search_left = MAX_SEARCH_PAGES_PER_TURN
         batched = len(calls) > 1
         for position, call in read_calls:
             check()
+            name = call["function"]["name"]
             try:
                 if finish:
                     raise ValueError("Do not call tools on the final turn.")
                 args = json.loads(call["function"]["arguments"])
                 if not isinstance(args, dict):
                     raise ValueError("Tool arguments must be an object.")
-                name = call["function"]["name"]
                 pages = _requested_pages(name, args)
                 wants_images = _call_wants_images(name, args)
                 if batched:
@@ -1262,7 +1559,9 @@ def explore(
                     if wants_images:
                         image_page_budget -= pages
                         image_budget -= 1
-                data, image = document.dispatch(name, args)
+                data, image, search_left = run_tool(name, args, search_left)
+            except ToolBudgetError as error:
+                data, image = {"error": str(error)}, None
             except (TypeError, ValueError, KeyError):
                 data, image = (
                     {
@@ -1288,6 +1587,14 @@ def explore(
                 )
             outcomes[position] = (data, image)
 
+        remaining_tokens = max(
+            0,
+            limit_tokens
+            - estimate_tokens(chat_payload(config, messages, finish))
+            - FINALIZATION_RESERVE_TOKENS
+            - TOOL_MESSAGE_OVERHEAD_TOKENS * len(calls),
+        )
+        kept_images = []
         for position, call in enumerate(calls):
             data, image = outcomes.get(
                 position,
@@ -1298,16 +1605,44 @@ def explore(
                     None,
                 ),
             )
+            remaining_calls = len(calls) - position
+            keep_image = bool(
+                image
+                and len(kept_images) < MAX_BATCH_IMAGES
+                and remaining_tokens - IMAGE_ESTIMATE_TOKENS
+                >= MIN_TOOL_RESULT_TOKENS * remaining_calls
+            )
+            if keep_image:
+                remaining_tokens -= IMAGE_ESTIMATE_TOKENS
+            elif image and isinstance(data, dict):
+                data = dict(data, images=False, image_omitted=True)
+            share = max(
+                MIN_TOOL_RESULT_TOKENS,
+                min(
+                    TOOL_OUTPUT_TOKEN_CAP,
+                    remaining_tokens
+                    - MIN_TOOL_RESULT_TOKENS * (remaining_calls - 1),
+                ),
+            )
+            name = call["function"]["name"]
+            bounded = bound_tool_result(name, data, share)
+            document.sync_bound_result(data, bounded, keep_image)
             messages.append(
                 dict(
                     role="tool",
                     tool_call_id=call["id"],
-                    content=json.dumps(data, ensure_ascii=False),
+                    content=json.dumps(bounded, ensure_ascii=False),
                 )
             )
-            if image and len(images) < MAX_BATCH_IMAGES:
-                images.append((call["id"], image))
-        for call_id, image in images:
+            remaining_tokens = max(
+                0,
+                remaining_tokens
+                - _json_tokens(bounded)
+                - TOOL_MESSAGE_OVERHEAD_TOKENS,
+            )
+            if keep_image:
+                kept_images.append((call["id"], image))
+        for call_id, image in kept_images:
             messages.append(
                 dict(
                     role="user",
