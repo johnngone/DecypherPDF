@@ -930,6 +930,8 @@ def main():
 
         job = db.get(args.job)
         _log(paths, args.job, traceback.format_exc())
+        if not job:
+            raise SystemExit(1)
         import errno
 
         from .resources import ResourcePressure, defer

@@ -191,6 +191,21 @@ def test_encrypted_never_moves_input(paths, db):
     assert src.exists() and not list(paths.originals.iterdir())
 
 
+def test_worker_missing_job_logs_original_error_without_masking(paths, monkeypatch):
+    import folderocr.worker as worker
+
+    monkeypatch.setattr(worker, "Paths", lambda: paths)
+    monkeypatch.setattr(sys, "argv", ["worker", "missing-job"])
+
+    with pytest.raises(SystemExit) as raised:
+        worker.main()
+
+    assert raised.value.code == 1
+    log = (paths.data / "logs" / "missing-job.log").read_text(encoding="utf-8")
+    assert "ValueError: Unknown job" in log
+    assert "AttributeError" not in log
+
+
 def test_gpu_failure_auto_visible_and_explicit_failure(paths, db, monkeypatch):
     import folderocr.worker as worker
 

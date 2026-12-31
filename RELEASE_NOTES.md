@@ -1,3 +1,8 @@
+# Unreleased
+
+- Clarify assistant spending limits: reservations are released for confirmed non-billable failures, estimates are kept when billing is uncertain, and valid reported usage is used when available.
+- Avoid masking a worker's original error when its job record has already been removed.
+
 # DecypherPDF 0.7.3
 
 - Scale bookmark-agent rounds, call limits, and wall-clock time by PDF page count and provider (local, DeepSeek, OpenAI Sol, or other), with editable limits in Settings -> Assistant.
