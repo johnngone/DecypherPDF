@@ -14,7 +14,6 @@ from .indexed_navigation import lines_for
 from .smart import heading_key
 
 
-MAX_ROUNDS = 18
 MAX_ESTIMATED_INPUT = 100_000
 MAX_BATCH_CALLS = 3
 MAX_BATCH_PAGES = 16
@@ -775,13 +774,17 @@ def explore(
     overview,
     region,
     *,
-    calls=32,
-    seconds=300,
+    rounds=None,
+    calls=None,
+    seconds=None,
 ):
     """Run the same document-tool agent for every configured provider protocol."""
     config = saved["config"]
-    deadline = time.monotonic() + max(0.0, float(seconds))
-    calls_left = max(0, int(calls))
+    plan = assistant.bookmark_budget(config, len(records))
+    round_count = max(0, plan["rounds"] if rounds is None else int(rounds))
+    calls_left = max(0, plan["calls"] if calls is None else int(calls))
+    time_budget = plan["seconds"] if seconds is None else seconds
+    deadline = time.monotonic() + max(0.0, float(time_budget))
 
     def take_budget():
         nonlocal calls_left
@@ -824,10 +827,11 @@ def explore(
         dict(role="system", content=INSTRUCTIONS),
         dict(role="user", content=initial),
     ]
-    for turn in range(MAX_ROUNDS):
+    reminder_turn = max(0, round_count - 4)
+    for turn in range(round_count):
         check()
-        finish = turn == MAX_ROUNDS - 1
-        if turn == 14:
+        finish = turn == round_count - 1
+        if round_count > 1 and turn == reminder_turn:
             reminder = (
                 "You have limited inspection turns left. Call review_outline now, "
                 "fix any issues, and return the final JSON bookmark plan."

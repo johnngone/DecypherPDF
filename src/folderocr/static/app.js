@@ -193,6 +193,7 @@ const settingTabs = [
 async function settings(tab = 0) {
   await statusInfo();
   const a = assistant.config,
+    b = a.budget,
     r = config.resources,
     ocr = profile.files.ocr,
     archive = profile.files.originals;
@@ -309,6 +310,40 @@ async function settings(tab = 0) {
       field("cap", "Budget / document", a.per_job, "number") +
       field("month", "Monthly budget", a.monthly, "number") +
       "</div><p>Rates are examples. Enter your own provider rates for budget estimates.</p>" +
+      "<h3>Bookmark agent limits</h3>" +
+      "<p>Rounds and calls scale with document pages. The agent adds one round for each started block of pages above the base page count. Calls are twice the rounds, bounded by the minimum and maximum. Time scales with rounds and provider, up to each provider maximum.</p>" +
+      '<div class="row wrap">' +
+      field("agentBasePages", "Pages before scaling", b.base_pages, "number") +
+      field("agentBaseRounds", "Base rounds", b.base_rounds, "number") +
+      field("agentPagesPerRound", "Pages per extra round", b.pages_per_round, "number") +
+      field("agentMaxRounds", "Maximum rounds", b.max_rounds, "number") +
+      field("agentMinCalls", "Minimum calls", b.min_calls, "number") +
+      field("agentMaxCalls", "Maximum calls", b.max_calls, "number") +
+      "</div>" +
+      [
+        ["local", "Local", "Local"],
+        ["deepseek", "Deepseek", "DeepSeek"],
+        ["sol", "Sol", "OpenAI Sol"],
+        ["other", "Other", "Other"],
+      ]
+        .map(
+          ([key, id, label]) =>
+            '<div class="row wrap">' +
+            field(
+              "agent" + id + "Turn",
+              label + " seconds / round",
+              b[key].seconds_per_round,
+              "number",
+            ) +
+            field(
+              "agent" + id + "Max",
+              label + " maximum seconds",
+              b[key].max_seconds,
+              "number",
+            ) +
+            "</div>",
+        )
+        .join("") +
       btn("Test connection", "testAI()", "soft") +
       '<div id="models"></div></div>',
     select(
@@ -399,6 +434,13 @@ function preset(i) {
   $("rateOut").value = [0, 10, 1.2, 0.5][i];
 }
 function assistantSetup() {
+  const n = (id) => Number($(id).value),
+    b = assistant.config.budget,
+    provider = (key, label) => ({
+      ...b[key],
+      seconds_per_round: n("agent" + label + "Turn"),
+      max_seconds: n("agent" + label + "Max"),
+    });
   const payload = {
     enabled: $("aiEnabled").checked,
     config: {
@@ -408,10 +450,23 @@ function assistantSetup() {
       model: $("model").value.trim(),
       automatic: $("automatic").checked,
       images: $("images").checked,
-      input_rate: Number($("rateIn").value),
-      output_rate: Number($("rateOut").value),
-      per_job: Number($("cap").value),
-      monthly: Number($("month").value),
+      input_rate: n("rateIn"),
+      output_rate: n("rateOut"),
+      per_job: n("cap"),
+      monthly: n("month"),
+      budget: {
+        ...b,
+        base_pages: n("agentBasePages"),
+        base_rounds: n("agentBaseRounds"),
+        pages_per_round: n("agentPagesPerRound"),
+        max_rounds: n("agentMaxRounds"),
+        min_calls: n("agentMinCalls"),
+        max_calls: n("agentMaxCalls"),
+        local: provider("local", "Local"),
+        deepseek: provider("deepseek", "Deepseek"),
+        sol: provider("sol", "Sol"),
+        other: provider("other", "Other"),
+      },
     },
   };
   const key = $("key").value.trim();

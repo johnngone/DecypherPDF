@@ -526,7 +526,42 @@ def test_legacy_local_http_config_is_preserved(paths):
     file = paths.data / "assistant.secret"
     config = dict(mode="local", url="http://ollama:11434/v1", model="test-model")
     file.write_text(json.dumps({"config": config}), encoding="utf-8")
-    assert Assistant.model_validate(load(paths)["config"]).allow_http
+    saved = load(paths)["config"]
+    assert Assistant.model_validate(saved).allow_http
+    assert saved["budget"]["base_pages"] == 50
+    assert saved["budget"]["local"]["seconds_per_round"] == 25
+
+
+def test_assistant_agent_budget_settings_round_trip(studio):
+    from folderocr import assistant
+
+    client, _ = studio
+    budget = assistant.AgentBudget(
+        base_pages=30,
+        base_rounds=12,
+        pages_per_round=80,
+        max_rounds=24,
+        min_calls=20,
+        max_calls=48,
+        local=assistant.ProviderBudget(seconds_per_round=35, max_seconds=1200),
+        deepseek=assistant.ProviderBudget(seconds_per_round=12, max_seconds=420),
+        sol=assistant.ProviderBudget(seconds_per_round=40, max_seconds=1000),
+        other=assistant.ProviderBudget(seconds_per_round=22, max_seconds=700),
+    )
+    config = assistant.Assistant(
+        mode="local",
+        url="http://localhost:11434/v1",
+        model="qwen3.5:9b",
+        allow_http=True,
+        budget=budget,
+    ).model_dump()
+    response = client.put("/api/v1/assistant", json={"config": config})
+    assert response.status_code == 200, response.text
+    saved = response.json()["config"]["budget"]
+    assert saved == budget.model_dump()
+    assert client.get("/api/v1/assistant").json()["config"]["budget"] == saved
+    invalid = {**config, "budget": {**config["budget"], "max_rounds": 2}}
+    assert client.put("/api/v1/assistant", json={"config": invalid}).status_code == 422
 
 
 def test_smart_text_image():

@@ -668,6 +668,12 @@ dialog #toast {
   margin-right: 4px;
   font-size: 13px;
 }
+.tools #zoom {
+  width: 78px;
+  padding-inline: 0;
+  text-align: center;
+  flex-shrink: 0;
+}
 .label {
   height: 46px;
   font-size: 13px;

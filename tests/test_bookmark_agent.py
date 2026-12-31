@@ -257,6 +257,115 @@ def test_failed_bookmark_request_refunds_its_spending_reservation(paths, db, mon
     assert [row[0] for row in rows] == [0]
 
 
+def test_bookmark_budget_scales_with_pages_and_provider():
+    configs = {
+        "local": {
+            "mode": "local",
+            "url": "http://localhost:11434/v1",
+            "model": "qwen3.5:9b",
+        },
+        "deepseek": {
+            "mode": "cloud",
+            "url": "https://api.deepseek.com",
+            "model": "deepseek-flash",
+        },
+        "sol": {
+            "mode": "cloud",
+            "url": "https://api.openai.com/v1",
+            "model": "gpt-6.2-sol",
+        },
+        "other": {
+            "mode": "cloud",
+            "url": "https://openrouter.ai/api/v1",
+            "model": "example/model",
+        },
+    }
+    expected = {
+        50: (18, 36, {"local": 450, "deepseek": 180, "sol": 540, "other": 360}),
+        150: (19, 38, {"local": 475, "deepseek": 190, "sol": 570, "other": 380}),
+        300: (21, 42, {"local": 525, "deepseek": 210, "sol": 630, "other": 420}),
+        600: (24, 48, {"local": 600, "deepseek": 240, "sol": 720, "other": 480}),
+        1000: (28, 56, {"local": 700, "deepseek": 280, "sol": 840, "other": 560}),
+        5000: (30, 60, {"local": 750, "deepseek": 300, "sol": 900, "other": 600}),
+    }
+    for pages, (rounds, calls, seconds) in expected.items():
+        for provider, config in configs.items():
+            budget = assistant.bookmark_budget(config, pages)
+            assert budget["provider"] == provider
+            assert budget["rounds"] == rounds
+            assert budget["calls"] == calls
+            assert budget["seconds"] == seconds[provider]
+
+
+def test_shared_agent_uses_budget_rounds_and_provider_timeout(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                budget=assistant.AgentBudget(
+                    base_pages=5,
+                    base_rounds=1,
+                    pages_per_round=1,
+                    max_rounds=3,
+                    min_calls=4,
+                    max_calls=8,
+                    local=assistant.ProviderBudget(
+                        seconds_per_round=7, max_seconds=30
+                    ),
+                ),
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    records = [page(TITLES[index % len(TITLES)]) for index in range(6)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    calls = []
+
+    def respond(saved, db, job, payload, estimated, *, timeout=None):
+        calls.append(timeout)
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"read-{len(calls)}",
+                    "type": "function",
+                    "function": {
+                        "name": "inspect_pages",
+                        "arguments": json.dumps({"pages": [1], "images": False}),
+                    },
+                }
+            ],
+        }, {"input": 10, "output": 5, "cost": 0, "estimated": False}
+
+    monkeypatch.setattr(assistant, "bookmark_response", respond)
+    result = bookmark_agent.explore(
+        saved,
+        db,
+        {"id": "scaled-budget"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    assert len(calls) == 2
+    assert all(0 < timeout <= 14 for timeout in calls)
+    assert calls[0] > 10
+    assert result["status"] == "unavailable"
+    assert "turn limit" in result["message"]
+
+
 def test_shared_agent_enforces_document_deadline_before_provider_call(
     paths, db, monkeypatch
 ):

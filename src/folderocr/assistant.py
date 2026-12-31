@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import time
@@ -75,6 +76,50 @@ def mode_for_endpoint(url, saved):
     return "local" if local else "cloud"
 
 
+class ProviderBudget(StrictModel):
+    seconds_per_round: int = Field(default=20, ge=1, le=90)
+    max_seconds: int = Field(default=600, ge=1, le=86400)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.max_seconds < self.seconds_per_round:
+            raise ValueError("Maximum seconds must be at least the per-round allowance")
+        return self
+
+
+class AgentBudget(StrictModel):
+    base_pages: int = Field(default=50, ge=0, le=100000)
+    base_rounds: int = Field(default=18, ge=1, le=100)
+    pages_per_round: int = Field(default=100, ge=1, le=100000)
+    max_rounds: int = Field(default=30, ge=1, le=100)
+    min_calls: int = Field(default=32, ge=1, le=1000)
+    max_calls: int = Field(default=64, ge=1, le=1000)
+    local: ProviderBudget = Field(
+        default_factory=lambda: ProviderBudget(
+            seconds_per_round=25, max_seconds=900
+        )
+    )
+    deepseek: ProviderBudget = Field(
+        default_factory=lambda: ProviderBudget(
+            seconds_per_round=10, max_seconds=360
+        )
+    )
+    sol: ProviderBudget = Field(
+        default_factory=lambda: ProviderBudget(
+            seconds_per_round=30, max_seconds=900
+        )
+    )
+    other: ProviderBudget = Field(default_factory=ProviderBudget)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.max_rounds < self.base_rounds:
+            raise ValueError("Maximum rounds must be at least the base rounds")
+        if self.max_calls < self.min_calls:
+            raise ValueError("Maximum calls must be at least the minimum calls")
+        return self
+
+
 class Assistant(StrictModel):
     mode: Literal["offline", "local", "cloud"] = "offline"
     allow_http: bool = False
@@ -86,6 +131,7 @@ class Assistant(StrictModel):
     output_rate: float = Field(1.2, ge=0, le=10000)
     per_job: float = Field(0.10, ge=0)
     monthly: float = Field(5, ge=0)
+    budget: AgentBudget = Field(default_factory=AgentBudget)
 
     @model_validator(mode="after")
     def check(self):
@@ -125,7 +171,36 @@ def load(paths):
         "allow_http",
         config["mode"] == "local" and config["url"].lower().startswith("http://"),
     )
+    config["budget"] = AgentBudget.model_validate(config.get("budget") or {}).model_dump()
     return saved
+
+
+def bookmark_budget(config, pages):
+    """Return page- and provider-scaled bookmark agent limits."""
+    budget = AgentBudget.model_validate(config.get("budget") or {})
+    page_count = max(0, int(pages))
+    rounds = min(
+        budget.max_rounds,
+        budget.base_rounds
+        + math.ceil(max(0, page_count - budget.base_pages) / budget.pages_per_round),
+    )
+    calls = min(budget.max_calls, max(budget.min_calls, 2 * rounds))
+    if config.get("mode") == "local":
+        provider = "local"
+    elif uses_openai_sol(config):
+        provider = "sol"
+    else:
+        host = (urlsplit(config.get("url", "")).hostname or "").rstrip(".").lower()
+        provider = "deepseek" if host == "api.deepseek.com" else "other"
+    allowance = getattr(budget, provider)
+    seconds = min(allowance.max_seconds, rounds * allowance.seconds_per_round)
+    return dict(
+        provider=provider,
+        pages=page_count,
+        rounds=rounds,
+        calls=calls,
+        seconds=seconds,
+    )
 
 
 def public(paths):
