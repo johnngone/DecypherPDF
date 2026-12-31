@@ -235,7 +235,7 @@ def matches_observation(phrase, lines):
             return True
         block = [anchor]
         skipped = False
-        pending_skip = False
+        pending_skip = None
         last_index = index
         while len(block) < MAX_HEADING_LINES:
             next_index = last_index + 1
@@ -248,14 +248,17 @@ def matches_observation(phrase, lines):
                 >= HEADING_COLUMN_OVERLAP
             )
             if not aligned:
+                left = min(item.x for item in block)
+                right = max(item.right for item in block)
                 if (
                     not skipped
-                    and not pending_skip
+                    and pending_skip is None
                     and form_code(line.text)
+                    and (line.right <= left or line.x >= right)
                     and next_index + 1 < len(ordered)
                 ):
                     skipped = True
-                    pending_skip = True
+                    pending_skip = line
                     last_index = next_index
                     continue
                 break
@@ -263,8 +266,15 @@ def matches_observation(phrase, lines):
             limit = HEADING_SKIP_GAP if pending_skip else HEADING_LINE_GAP
             if not 0 < gap <= limit:
                 break
+            if pending_skip is not None:
+                left = min(item.x for item in [*block, line])
+                right = max(item.right for item in [*block, line])
+                if not (
+                    pending_skip.right <= left or pending_skip.x >= right
+                ):
+                    break
             block.append(line)
-            pending_skip = False
+            pending_skip = None
             last_index = next_index
             if len(block) >= 2 and equivalent_title(
                 phrase, " ".join(item.text for item in block)

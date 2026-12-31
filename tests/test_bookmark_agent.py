@@ -781,6 +781,22 @@ def test_heading_block_only_skips_one_out_of_column_form_code():
             Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.65, 0.26),
         ],
     )
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("DETAIL EXPLANATION OF CONTROL", 0.10, 0.55, 0.20),
+            Line("LB.20797", 0.10, 0.115, 0.225),
+            Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.65, 0.26),
+        ],
+    )
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("DETAIL EXPLANATION OF CONTROL", 0.10, 0.50, 0.20),
+            Line("LB.20797", 0.52, 0.60, 0.225),
+            Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.70, 0.26),
+        ],
+    )
 
 
 @pytest.mark.parametrize(
@@ -1431,7 +1447,9 @@ def test_check_failure_propagates_from_unexplained_starts_and_assist(
     monkeypatch.setattr(
         bookmark_structure,
         "heading_outline",
-        lambda *_: (_ for _ in ()).throw(RuntimeError("parser boom")),
+        lambda *_: (_ for _ in ()).throw(
+            RuntimeError("parser boom OCR-FRAGMENT-DO-NOT-LOG")
+        ),
     )
     with caplog.at_level(logging.WARNING, logger="folderocr.navigation"):
         assert navigation.local_outline_status(
@@ -1440,7 +1458,8 @@ def test_check_failure_propagates_from_unexplained_starts_and_assist(
     assert not navigation.local_outline_complete(records, features, local, scanned)
     assert "Bookmark completeness check failed at heading outline" in caplog.text
     assert "RuntimeError" in caplog.text
-    assert "parser boom" in caplog.text
+    assert "parser boom" not in caplog.text
+    assert "OCR-FRAGMENT-DO-NOT-LOG" not in caplog.text
 
     def configured(_):
         return {
