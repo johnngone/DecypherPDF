@@ -20,18 +20,27 @@ class OutlineCheckFailed(Exception):
     pass
 
 
+def _safe_error_detail(error):
+    if isinstance(error, json.JSONDecodeError):
+        return f" (line {error.lineno}, column {error.colno})"
+    if isinstance(error, UnicodeError):
+        return f" (encoding {error.encoding}, position {error.start})"
+    if isinstance(error, OSError) and error.errno is not None:
+        return f" (errno {error.errno})"
+    return ""
+
+
 def _outline_check(name, callback):
     try:
         return callback()
     except OutlineCheckFailed:
         raise
     except Exception as error:
-        detail = " ".join(str(error).split())[:200]
         logger.warning(
-            "Bookmark completeness check failed at %s: %s: %s",
+            "Bookmark completeness check failed at %s: %s%s",
             name,
             type(error).__name__,
-            detail,
+            _safe_error_detail(error),
         )
         raise OutlineCheckFailed(name) from error
 
@@ -1087,10 +1096,12 @@ def _indexed_outline_complete(records, features, local):
 
     plan = _outline_check("indexed analysis", lambda: analyze(records, features))
     if not plan or not plan.rows:
-        return False
+        return None
     selected = _outline_check("indexed selection", lambda: plan.local())
     outline = _outline_check("indexed outline", lambda: plan.outline(selected))
-    if outline != local or len(selected) != len(plan.rows):
+    if outline != local:
+        return None
+    if len(selected) != len(plan.rows):
         return False
     for index, row in enumerate(plan.rows):
         page = selected.get(index)
@@ -1132,12 +1143,14 @@ def _drawing_outline_complete(records, features, local):
         "drawing plan", lambda: drawing_plan(records, features)
     )
     if not plan or not plan[1]:
-        return False
+        return None
     anchors, rows = plan
+    outline = _outline_check("drawing outline", lambda: drawing_outline(plan))
+    if outline != local:
+        return None
     if not all(reliable for _, _, reliable, _ in rows):
         return False
-    outline = _outline_check("drawing outline", lambda: drawing_outline(plan))
-    return outline == local and len(outline) == len(anchors) + len(rows)
+    return len(outline) == len(anchors) + len(rows)
 
 
 def _printed_outline_complete(records, features, local):
@@ -1146,7 +1159,9 @@ def _printed_outline_complete(records, features, local):
     printed = _outline_check(
         "printed structure", lambda: printed_structure(records, features)
     )
-    return bool(printed and printed == local)
+    if not printed or printed != local:
+        return None
+    return True
 
 
 def local_outline_status(records, features, local, evidence):
@@ -1154,26 +1169,29 @@ def local_outline_status(records, features, local, evidence):
     if not local:
         return OUTLINE_INCOMPLETE
     try:
-        complete = (
-            _indexed_outline_complete(records, features, local)
-            or _drawing_outline_complete(records, features, local)
-            or _printed_outline_complete(records, features, local)
-        )
-        if not complete:
-            return OUTLINE_INCOMPLETE
-        return (
-            OUTLINE_COMPLETE
-            if not _unexplained_starts(records, features, local, evidence)
-            else OUTLINE_INCOMPLETE
-        )
+        for check in (
+            _indexed_outline_complete,
+            _drawing_outline_complete,
+            _printed_outline_complete,
+        ):
+            result = check(records, features, local)
+            if result is None:
+                continue
+            if not result:
+                return OUTLINE_INCOMPLETE
+            return (
+                OUTLINE_COMPLETE
+                if not _unexplained_starts(records, features, local, evidence)
+                else OUTLINE_INCOMPLETE
+            )
+        return OUTLINE_INCOMPLETE
     except OutlineCheckFailed:
         return OUTLINE_CHECK_FAILED
     except Exception as error:
-        detail = " ".join(str(error).split())[:200]
         logger.warning(
-            "Bookmark completeness check failed: %s: %s",
+            "Bookmark completeness check failed: %s%s",
             type(error).__name__,
-            detail,
+            _safe_error_detail(error),
         )
         return OUTLINE_CHECK_FAILED
 

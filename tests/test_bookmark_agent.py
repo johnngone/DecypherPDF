@@ -1400,18 +1400,25 @@ def test_completeness_gate_uses_drawing_plan_even_with_partial_indexed_candidate
 def test_drawing_completeness_rejects_dropped_or_unreliable_rows(monkeypatch):
     from types import SimpleNamespace
 
-    from folderocr import bookmark_drawings
+    from folderocr import bookmark_drawings, bookmark_structure, indexed_navigation
 
     records = [page("Cover"), page("One"), page("Two")]
     features = [{"kind": "cover"}, {}, {}]
     scanned = navigation.scan(records, features)
     monkeypatch.setattr(navigation, "_unexplained_starts", lambda *_: False)
+    monkeypatch.setattr(indexed_navigation, "analyze", lambda *_: None)
+    printed_calls = []
     rows = [
         (SimpleNamespace(number=1, title="One"), 2, True, [2]),
         (SimpleNamespace(number=2, title="Two"), 2, True, [2]),
     ]
     plan = ([[1, "Cover", 1]], rows)
     local = bookmark_drawings.drawing_outline(plan)
+    monkeypatch.setattr(
+        bookmark_structure,
+        "printed_structure",
+        lambda *_: printed_calls.append(1) or local,
+    )
     assert all(reliable for _, _, reliable, _ in rows)
     monkeypatch.setattr(bookmark_drawings, "drawing_plan", lambda *_: plan)
     assert navigation.local_outline_status(records, features, local, scanned) == (
@@ -1428,6 +1435,7 @@ def test_drawing_completeness_rejects_dropped_or_unreliable_rows(monkeypatch):
     assert navigation.local_outline_status(records, features, local, scanned) == (
         navigation.OUTLINE_INCOMPLETE
     )
+    assert printed_calls == []
 
 
 def test_check_failure_propagates_from_unexplained_starts_and_assist(
