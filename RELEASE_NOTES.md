@@ -1,7 +1,9 @@
-# Unreleased
+# DecypherPDF 0.7.4
 
 - Clarify assistant spending limits: reservations are released for confirmed non-billable failures, estimates are kept when billing is uncertain, and valid reported usage is used when available.
 - Avoid masking a worker's original error when its job record has already been removed.
+- Skip spending ledger rows for zero-cost local assistant requests.
+- Remove retired bookmark review routes and obsolete bookmark-evidence helpers.
 
 # DecypherPDF 0.7.3
 

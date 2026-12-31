@@ -381,7 +381,7 @@ async function settings(tab = 0) {
         "number",
       ) +
       field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
-    "<b>DecypherPDF · 0.7.3</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
+    "<b>DecypherPDF · 0.7.4</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
       field("pass", "Set or change application password", "", "password") +
       (assistant.password
         ? check("removePass", "Remove password", false) +
