@@ -1,3 +1,9 @@
+# DecypherPDF 0.7.3
+
+- Scale bookmark-agent rounds, call limits, and wall-clock time by PDF page count and provider (local, DeepSeek, OpenAI Sol, or other), with editable limits in Settings -> Assistant.
+- Keep the PDF viewer zoom control at a fixed width in fit-width and percentage modes so adjacent toolbar buttons stay in place.
+- Add tests for page/provider budget scaling, per-provider timeouts, settings persistence, and legacy assistant configuration defaults.
+
 # DecypherPDF 0.7.2
 
 - Harden the GPU self-test lifecycle: verification errors leave a clear unavailable state, the probe is cancelled and joined on shutdown, and explicit CPU jobs can start while GPU checking continues.
