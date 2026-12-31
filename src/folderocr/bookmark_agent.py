@@ -32,6 +32,12 @@ ROLES = (
 CAPTION = re.compile(
     r"(?i)^(?:fig(?:ure)?\.?\s*\d|see\b|note[:.]|warning[:.]|caution[:.])"
 )
+FORM_CODE = re.compile(r"(?:[A-Z]\.?){1,4}\d{3,8}", re.I)
+MAX_HEADING_LINES = 4
+HEADING_COLUMN_TOLERANCE = 0.08
+HEADING_COLUMN_OVERLAP = 0.02
+HEADING_LINE_GAP = 0.06
+HEADING_SKIP_GAP = 0.10
 
 INSTRUCTIONS = """You are reviewing a scanned manual to build useful PDF bookmarks.
 Start with the supplied structure. If image sharing is on, request a contact sheet to see how the manual is
@@ -76,6 +82,12 @@ FINISH_PROMPT = (
     '"unresolved" (array of objects with "page" and "title"), and "reparent" (array). '
     "Use only evidence IDs from inspection tools; put unverified entries in unresolved. "
     "Do not return skip when coherent section starts were found. Return JSON only."
+)
+
+FORMAT_PROMPT = (
+    "Return only the final bookmark plan as one complete JSON object with keys "
+    '"decision", "bookmarks", "unresolved", and "reparent". Do not use Markdown, '
+    "code fences, commentary, or tool calls."
 )
 
 
@@ -188,7 +200,7 @@ TOOLS = (
 @dataclass(frozen=True)
 class Observation:
     page: int
-    text: tuple
+    lines: tuple
     image: object = None
 
 
@@ -198,23 +210,78 @@ def same_title(left, right):
     )
 
 
+def equivalent_title(left, right):
+    a, b = heading_key(left), heading_key(right)
+    return bool(
+        a
+        and b
+        and (
+            a == b
+            or len(a) >= 8
+            and a.replace(" ", "") == b.replace(" ", "")
+        )
+    )
+
+
+def form_code(text):
+    return bool(FORM_CODE.fullmatch("".join(text.split())))
+
+
 def matches_observation(phrase, lines):
-    """Match a heading that may wrap across adjacent lines or contain a form number."""
-    if any(same_title(phrase, line) for line in lines):
-        return True
-    for width in (2, 3, 4):
-        for index in range(max(0, len(lines) - width + 1)):
-            if same_title(phrase, " ".join(lines[index : index + width])):
+    """Match one OCR line or up to four aligned lines in a heading block."""
+    ordered = sorted(lines, key=lambda line: (line.y, line.x))
+    for index, anchor in enumerate(ordered):
+        if same_title(phrase, anchor.text):
+            return True
+        block = [anchor]
+        skipped = False
+        pending_skip = False
+        last_index = index
+        while len(block) < MAX_HEADING_LINES:
+            next_index = last_index + 1
+            if next_index >= len(ordered):
+                break
+            line = ordered[next_index]
+            aligned = (
+                abs(line.x - anchor.x) <= HEADING_COLUMN_TOLERANCE
+                and min(anchor.right, line.right) - max(anchor.x, line.x)
+                >= HEADING_COLUMN_OVERLAP
+            )
+            if not aligned:
+                if (
+                    not skipped
+                    and not pending_skip
+                    and form_code(line.text)
+                    and next_index + 1 < len(ordered)
+                ):
+                    skipped = True
+                    pending_skip = True
+                    last_index = next_index
+                    continue
+                break
+            gap = line.y - block[-1].y
+            limit = HEADING_SKIP_GAP if pending_skip else HEADING_LINE_GAP
+            if not 0 < gap <= limit:
+                break
+            block.append(line)
+            pending_skip = False
+            last_index = next_index
+            if len(block) >= 2 and equivalent_title(
+                phrase, " ".join(item.text for item in block)
+            ):
                 return True
-    tokens = heading_key(phrase).split()
-    if len(tokens) < 3:
-        return False
-    top = [word for line in lines[:16] for word in heading_key(line).split()]
-    position = 0
-    for word in top:
-        if position < len(tokens) and word == tokens[position]:
-            position += 1
-    return position == len(tokens)
+    return False
+
+
+def validate_plan_shape(plan):
+    if not isinstance(plan, dict):
+        raise ValueError("Expected a JSON object")
+    decision = plan.get("decision")
+    if not isinstance(decision, str) or decision not in {"generate", "partial", "skip"}:
+        raise ValueError("Invalid or missing bookmark decision.")
+    for field in ("bookmarks", "unresolved", "reparent"):
+        if not isinstance(plan.get(field), list):
+            raise ValueError(f"Bookmark plan field '{field}' must be a list.")
 
 
 class Document:
@@ -296,9 +363,7 @@ class Document:
 
     def observe(self, n, lines, headings, image=None):
         key = f"E{len(self.observations) + 1}"
-        self.observations[key] = Observation(
-            n, tuple([*headings, *(line.text for line in lines)]), image
-        )
+        self.observations[key] = Observation(n, tuple(lines), image)
         return dict(
             page=n,
             evidence=key,
@@ -402,7 +467,7 @@ class Document:
                 self.features[page - 1].get("kind") == "cover"
                 or bool(quote and any(item.image for item in here))
             )
-        if any(matches_observation(title, item.text) for item in here):
+        if any(matches_observation(title, item.lines) for item in here):
             return True
         images = {item.image for item in here if item.image}
         if (
@@ -413,17 +478,18 @@ class Document:
         ):
             return True
         if not quote or not any(
-            matches_observation(quote, item.text) for item in here
+            matches_observation(quote, item.lines) for item in here
         ):
             return False
+        if role not in ("drawing", "group"):
+            return equivalent_title(title, quote)
         # A named drawing/parts group may borrow the equipment name from an adjacent, inspected sheet.
         supporting = [item for _, item in observations if abs(item.page - page) <= 3]
-        permitted = supporting if role in ("drawing", "group") else here
         words = {
             word
-            for item in permitted
-            for line in item.text
-            for word in heading_key(line).split()
+            for item in supporting
+            for line in item.lines
+            for word in heading_key(line.text).split()
         }
         generic = {
             "drawing",
@@ -448,10 +514,7 @@ class Document:
         return bool(
             terms
             and terms <= words
-            and (
-                role not in ("drawing", "group")
-                or len({i.page for i in supporting}) >= 2
-            )
+            and len({i.page for i in supporting}) >= 2
         )
 
     def running_head(self, title, page):
@@ -504,13 +567,12 @@ class Document:
                 issues.append([1, node["title"], node["page"]])
 
     def verify(self, plan):
-        if plan.get("decision") == "skip":
+        validate_plan_shape(plan)
+        if plan["decision"] == "skip":
             return self.local, []
-        rows = plan.get("bookmarks")
-        uncertainties = plan.get("unresolved")
-        changes = plan.get("reparent", [])
-        if not all(isinstance(value, list) for value in (rows, uncertainties, changes)):
-            raise ValueError("Invalid bookmark plan lists.")
+        rows = plan["bookmarks"]
+        uncertainties = plan["unresolved"]
+        changes = plan["reparent"]
         issues = []
         nodes = dict(self.seeds)
         added = []
@@ -705,16 +767,30 @@ def _call_wants_images(name, args):
     return name == "inspect_region"
 
 
-def message_text(message):
-    content = message.get("content")
+def content_text(content):
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        return "".join(
-            part.get("text", "") if isinstance(part, dict) else str(part)
-            for part in content
-        )
-    return ""
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        part["text"]
+        for part in content
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+
+
+def message_text(message):
+    return content_text(message.get("content")) if isinstance(message, dict) else ""
+
+
+def output_text(output):
+    if not isinstance(output, list):
+        return ""
+    return "".join(
+        content_text(item.get("content"))
+        for item in output
+        if isinstance(item, dict) and item.get("type") == "message"
+    )
 
 
 def chat_call(call, index):
@@ -827,6 +903,33 @@ def explore(
         dict(role="system", content=INSTRUCTIONS),
         dict(role="user", content=initial),
     ]
+
+    def parse_plan(content):
+        try:
+            plan = navigation.read_json_response({"content": content})
+        except ValueError as error:
+            detail = str(error)
+            if not detail.startswith("Provider returned "):
+                detail = f"Provider returned invalid JSON: {detail}"
+            return None, detail, True
+        try:
+            validate_plan_shape(plan)
+        except ValueError as error:
+            return None, f"Provider returned an invalid bookmark plan: {error}", False
+        return plan, None, False
+
+    def accept_plan(plan):
+        try:
+            if plan["decision"] == "skip":
+                if document.reviewed and (
+                    document.reviewed[0] != local or document.reviewed[1]
+                ):
+                    return document.reviewed, None, False
+                return None, None, True
+            return document.verify(plan), None, False
+        except ValueError as error:
+            return None, f"Provider returned an invalid bookmark plan: {error}", False
+
     reminder_turn = max(0, round_count - 4)
     for turn in range(round_count):
         check()
@@ -930,24 +1033,52 @@ def explore(
                 if item.get("type") == "function_call" and item.get("call_id")
             ]
             if not calls:
-                text = "".join(
-                    part.get("text", "")
-                    for item in output
-                    if item.get("type") == "message"
-                    for part in item.get("content", [])
-                    if part.get("type") == "output_text"
-                )
-                try:
-                    plan = navigation.read_json_response({"content": text})
-                    if plan.get("decision") == "skip":
-                        if document.reviewed and document.reviewed[0] != local:
-                            result = document.reviewed
-                        else:
-                            return navigation.skipped_bookmarks(local, "model_skipped", usage)
+                plan, failure, retry_parse = parse_plan(output_text(output))
+                if retry_parse:
+                    retry_payload = dict(
+                        payload,
+                        input=[*inputs, dict(role="user", content=FORMAT_PROMPT)],
+                        reasoning={"effort": "low"},
+                        tool_choice="none",
+                        max_output_tokens=3200,
+                    )
+                    retry_estimated = estimate_tokens(retry_payload)
+                    if retry_estimated <= MAX_ESTIMATED_INPUT:
+                        timeout, budget_failure = take_budget()
+                        if not budget_failure:
+                            try:
+                                retry_response, retry_used = assistant.bookmark_response(
+                                    saved, db, job, retry_payload, retry_estimated, timeout=timeout
+                                )
+                            except (ValueError, assistant.SpendingLimit):
+                                pass
+                            else:
+                                for key in ("input", "output", "cost"):
+                                    usage[key] += retry_used[key]
+                                usage["estimated"] |= retry_used["estimated"]
+                                retry_output = (
+                                    retry_response.get("output")
+                                    if isinstance(retry_response, dict)
+                                    else None
+                                )
+                                if (
+                                    isinstance(retry_response, dict)
+                                    and retry_response.get("status") == "completed"
+                                    and isinstance(retry_output, list)
+                                    and all(isinstance(item, dict) for item in retry_output)
+                                ):
+                                    plan, retry_failure, _ = parse_plan(
+                                        output_text(retry_output)
+                                    )
+                                    failure = retry_failure if plan is None else None
+                if plan is not None:
+                    value, plan_failure, skip_model = accept_plan(plan)
+                    if skip_model:
+                        return navigation.skipped_bookmarks(local, "model_skipped", usage)
+                    if plan_failure:
+                        failure = plan_failure
                     else:
-                        result = document.verify(plan)
-                except ValueError:
-                    failure = "OpenAI returned no valid bookmark plan."
+                        result = value
                 break
             for index, call in enumerate(calls):
                 check()
@@ -1044,17 +1175,41 @@ def explore(
             assistant_entry["tool_calls"] = calls
         messages.append(assistant_entry)
         if not calls:
-            try:
-                plan = navigation.read_json_response({"content": message_text(message)})
-                if plan.get("decision") == "skip":
-                    if document.reviewed and document.reviewed[0] != local:
-                        result = document.reviewed
-                    else:
-                        return navigation.skipped_bookmarks(local, "model_skipped", usage)
+            plan, failure, retry_parse = parse_plan(content_text(message.get("content")))
+            if retry_parse:
+                retry_messages = [
+                    *messages,
+                    dict(role="user", content=FORMAT_PROMPT),
+                ]
+                retry_payload = chat_payload(config, retry_messages, True)
+                retry_estimated = estimate_tokens(retry_payload)
+                if retry_estimated <= limit_tokens:
+                    timeout, budget_failure = take_budget()
+                    if not budget_failure:
+                        try:
+                            retry_message, retry_used = assistant.bookmark_response(
+                                saved, db, job, retry_payload, retry_estimated, timeout=timeout
+                            )
+                        except (ValueError, assistant.SpendingLimit):
+                            pass
+                        else:
+                            for key in ("input", "output", "cost"):
+                                usage[key] += retry_used[key]
+                            usage["estimated"] |= retry_used["estimated"]
+                            plan, retry_failure, _ = parse_plan(
+                                content_text(retry_message.get("content"))
+                                if isinstance(retry_message, dict)
+                                else ""
+                            )
+                            failure = retry_failure if plan is None else None
+            if plan is not None:
+                value, plan_failure, skip_model = accept_plan(plan)
+                if skip_model:
+                    return navigation.skipped_bookmarks(local, "model_skipped", usage)
+                if plan_failure:
+                    failure = plan_failure
                 else:
-                    result = document.verify(plan)
-            except ValueError:
-                failure = "Provider returned no valid bookmark plan."
+                    result = value
             break
         images = []
         outcomes = {}
@@ -1173,7 +1328,7 @@ def explore(
             message=failure or "The bookmark inspection reached its turn limit.",
         )
     outline, issues = result
-    if not local and not outline:
+    if not local and not outline and not issues:
         return navigation.skipped_bookmarks(local, "model_skipped", usage)
     return dict(
         status="applied" if outline != local else "review" if issues else "checked",

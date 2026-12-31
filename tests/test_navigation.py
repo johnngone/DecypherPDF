@@ -74,6 +74,58 @@ def test_missing_parent_does_not_attach_child_to_previous_section():
     assert rejected == [[1, "Maintenance", 2]]
 
 
+@pytest.mark.parametrize("content", [None, 42, ["text"], "", "  \n"])
+def test_read_json_response_rejects_missing_or_non_string_content(content):
+    with pytest.raises(ValueError, match="JSON content"):
+        navigation.read_json_response({"content": content})
+    with pytest.raises(ValueError, match="JSON content"):
+        navigation.read_json_response({})
+    with pytest.raises(ValueError, match="JSON content"):
+        navigation.read_json_response(None)
+
+
+def test_read_json_response_accepts_prose_around_one_fenced_block():
+    content = (
+        "Here is the final structure.\n"
+        "```JSON\n"
+        '{"decision":"skip","bookmarks":[],"unresolved":[],"reparent":[]}\n'
+        "```\n"
+        "No bookmarks were supported."
+    )
+    assert navigation.read_json_response({"content": content}) == {
+        "decision": "skip",
+        "bookmarks": [],
+        "unresolved": [],
+        "reparent": [],
+    }
+    plain = '{"decision":"partial","bookmarks":[],"unresolved":[],"reparent":[]}'
+    assert navigation.read_json_response(
+        {"content": f"Plan:\n```\n{plain}\n```"}
+    )["decision"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "```json\n{\"a\":1}\n```\n```json\n{\"b\":2}\n```",
+        "```json\n[{\"a\":1}]\n```",
+        "```json\n{\"a\":1",
+        "```python\n{\"a\":1}\n```",
+        "Here is raw JSON: {\"a\":1}",
+        "not json at all",
+    ],
+)
+def test_read_json_response_rejects_ambiguous_or_truncated_json(content):
+    with pytest.raises(ValueError):
+        navigation.read_json_response({"content": content})
+
+
+@pytest.mark.parametrize("content", ['[{"a":1}]', '"text"', "123", "null", "true"])
+def test_read_json_response_rejects_non_object_json(content):
+    with pytest.raises(ValueError, match="Expected a JSON object"):
+        navigation.read_json_response({"content": content})
+
+
 def test_procedure_index_pairs_roman_numerals_by_row_within_procedure():
     index = record(
         line("SUB PROCEDURE INDEX"),

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import secrets
+import socket
 import time
 import urllib.request
 import urllib.error
@@ -26,6 +27,7 @@ from .files import atomic_json
 HOSTED_ENDPOINTS = {"api.deepseek.com", "api.openai.com", "openrouter.ai", "ollama.com"}
 HOSTED_MODE_MESSAGE = "Use Cloud mode for this hosted API endpoint."
 OPENAI_SOL = "gpt-6.2-sol"
+NON_BILLABLE_HTTP = frozenset({401, 402, 403, 429})
 
 
 def uses_openai_sol(config):
@@ -261,6 +263,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class ProviderError(ValueError):
+    def __init__(self, message, *, status=None, non_billable=False):
+        super().__init__(message)
+        self.status = status
+        self.non_billable = non_billable
+
+
 def request(a, route, payload=None, *, timeout=90):
     config = a["config"]
     endpoint_policy(
@@ -284,14 +293,23 @@ def request(a, route, payload=None, *, timeout=90):
             403: "Provider denied access (403). Check key permissions.",
             429: "Provider rate limit reached (429). Try again shortly.",
         }
-        raise ValueError(
+        raise ProviderError(
             messages.get(
                 exc.code,
                 f"Provider returned HTTP {exc.code}. Check the endpoint and model.",
-            )
+            ),
+            status=exc.code,
+            non_billable=exc.code in NON_BILLABLE_HTTP,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise ProviderError(
+            f"Provider unavailable ({getattr(exc, 'code', 'connection error')}). Check the endpoint, key and model.",
+            non_billable=isinstance(
+                exc.reason, (ConnectionRefusedError, socket.gaierror)
+            ),
         ) from None
     except Exception as exc:
-        raise ValueError(
+        raise ProviderError(
             f"Provider unavailable ({getattr(exc, 'code', 'connection error')}). Check the endpoint, key and model."
         ) from None
 
@@ -319,8 +337,9 @@ def _send_request(saved, route, payload, timeout=None):
 def _request_with_refund(saved, db, reservation, route, payload, timeout=None):
     try:
         return _send_request(saved, route, payload, timeout)
-    except Exception:
-        settle_spending(db, reservation, 0)
+    except Exception as error:
+        if getattr(error, "non_billable", False):
+            settle_spending(db, reservation, 0)
         raise
 
 
@@ -348,6 +367,30 @@ def reserve_spending(db, job, config, estimate):
 def settle_spending(db, reservation, amount):
     with db.connection(True) as con:
         con.execute("UPDATE spending SET amount=? WHERE rowid=?", (amount, reservation))
+
+
+def _chat_usage(response, config, input_estimate, limit):
+    usage = response.get("usage")
+    estimated = not isinstance(usage, dict)
+    inp, out = input_estimate, limit
+    if not estimated:
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        if (
+            type(prompt_tokens) is int
+            and prompt_tokens >= 0
+            and type(completion_tokens) is int
+            and completion_tokens >= 0
+        ):
+            inp, out = prompt_tokens, completion_tokens
+        else:
+            estimated = True
+    cost = (
+        (inp * config.input_rate + out * config.output_rate) / 1e6
+        if config.mode == "cloud"
+        else 0
+    )
+    return inp, out, cost, estimated
 
 
 def openai_bookmark_response(
@@ -396,6 +439,10 @@ def chat_bookmark_response(
     )
     if not isinstance(response, dict):
         raise ValueError("Unexpected provider response")
+    inp, out, cost, estimated = _chat_usage(
+        response, config, input_estimate, limit
+    )
+    settle_spending(db, reservation, cost)
     choices = response.get("choices")
     if (
         not isinstance(choices, list)
@@ -405,21 +452,6 @@ def chat_bookmark_response(
     ):
         raise ValueError("Unexpected provider response")
     message = choices[0]["message"]
-    usage = response.get("usage")
-    estimated = not isinstance(usage, dict)
-    inp, out = input_estimate, limit
-    if not estimated:
-        prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
-        if type(prompt_tokens) is int and prompt_tokens >= 0 and type(completion_tokens) is int and completion_tokens >= 0:
-            inp, out = prompt_tokens, completion_tokens
-        else:
-            estimated = True
-    cost = (
-        (inp * config.input_rate + out * config.output_rate) / 1e6
-        if config.mode == "cloud"
-        else 0
-    )
-    settle_spending(db, reservation, cost)
     return message, dict(input=inp, output=out, cost=cost, estimated=estimated)
 
 
@@ -700,16 +732,11 @@ def complete(
         result = _request_with_refund(
             a, db, rid, "chat/completions", payload, timeout
         )
-        msg = result["choices"][0]["message"]
-        usage = result.get("usage") or {}
-        inp = usage.get("prompt_tokens", approx)
-        out = usage.get("completion_tokens", limit)
-        cost = (
-            (inp * config.input_rate + out * config.output_rate) / 1e6
-            if config.mode == "cloud"
-            else 0
-        )
+        if not isinstance(result, dict):
+            raise ValueError("Unexpected provider response")
+        inp, out, cost, estimated = _chat_usage(result, config, approx, limit)
         settle_spending(db, rid, cost)
+        msg = result["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
         op = None
         protocol = None
@@ -738,7 +765,7 @@ def complete(
             content=content,
             operation=op,
             **({"_protocol": protocol} if protocol else {}),
-            usage=dict(input=inp, output=out, cost=cost, estimated=not bool(usage)),
+            usage=dict(input=inp, output=out, cost=cost, estimated=estimated),
         )
     except (KeyError, TypeError, IndexError):
         raise ValueError("Unexpected provider response") from None

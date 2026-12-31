@@ -83,29 +83,64 @@ def oom_kills():
     return 0
 
 
+def _gpu_failure(status, message):
+    return {
+        "total_mb": 0,
+        "available_mb": 0,
+        "processes": {},
+        "processes_complete": False,
+        "status": status,
+        "error": message,
+    }
+
+
 def gpu_capacity(index):
     try:
         import pynvml as nv
-
+    except Exception as error:
+        return _gpu_failure("telemetry_error", f"GPU telemetry unavailable: {error}")
+    try:
         nv.nvmlInit()
+        if not 0 <= index < nv.nvmlDeviceGetCount():
+            return _gpu_failure("no_device", f"No NVIDIA GPU at device index {index}")
         handle = nv.nvmlDeviceGetHandleByIndex(index)
         memory = nv.nvmlDeviceGetMemoryInfo(handle)
-        processes = {}
-        try:
-            processes = {
-                p.pid: p.usedGpuMemory / MIB
-                for p in nv.nvmlDeviceGetComputeRunningProcesses(handle)
-                if p.usedGpuMemory <= memory.total
-            }
-        except nv.NVMLError:
-            pass
-        return {
-            "total_mb": memory.total / MIB,
-            "available_mb": memory.free / MIB,
-            "processes": processes,
-        }
+        total_mb = memory.total / MIB
+        available_mb = memory.free / MIB
+        if total_mb <= 0:
+            return _gpu_failure(
+                "telemetry_error", "GPU telemetry returned no total memory"
+            )
+    except Exception as error:
+        return _gpu_failure("telemetry_error", f"GPU telemetry unavailable: {error}")
+    processes = {}
+    complete = True
+    try:
+        running = nv.nvmlDeviceGetComputeRunningProcesses(handle)
     except Exception:
-        return {"total_mb": 0, "available_mb": 0, "processes": {}}
+        running = ()
+        complete = False
+    if not isinstance(running, (list, tuple)):
+        running = ()
+        complete = False
+    for process in running:
+        try:
+            pid = process.pid
+            used = process.usedGpuMemory
+            if type(pid) is int and type(used) is int and 0 <= used <= memory.total:
+                processes[pid] = used / MIB
+            else:
+                complete = False
+        except (AttributeError, TypeError, ValueError):
+            complete = False
+    return {
+        "total_mb": total_mb,
+        "available_mb": available_mb,
+        "processes": processes,
+        "processes_complete": complete,
+        "status": "ok",
+        "error": None,
+    }
 
 
 def sample_key(job, device):
@@ -190,7 +225,15 @@ def plan(job, limits, gpu, active, learned):
     if device == "gpu":
         headroom = max(requested.gpu_reserve_mb, gpu["total_mb"] * 0.1)
         pending_gpu = sum(
-            max(0, j["reservation"]["gpu_mb"] - j.get("gpu_current_mb", 0))
+            max(
+                0,
+                j["reservation"]["gpu_mb"]
+                - (
+                    j.get("gpu_current_mb")
+                    if isinstance(j.get("gpu_current_mb"), (int, float))
+                    else 0
+                ),
+            )
             for j in active
             if j["actual_device"] == "gpu"
             and j["execution"]["gpu_device"] == requested.gpu_device
@@ -270,4 +313,5 @@ def defer(db, job_id, pressure):
         ),
         force_cpu=job.get("force_cpu", False) or cpu_fallback,
         fallback_reason=str(pressure) if cpu_fallback else job.get("fallback_reason"),
+        gpu_wait_since=0,
     )

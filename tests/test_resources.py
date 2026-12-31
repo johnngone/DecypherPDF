@@ -1,5 +1,7 @@
 import threading
 from pathlib import Path
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -416,6 +418,402 @@ def test_explicit_cpu_job_schedules_while_gpu_probe_is_checking(paths, monkeypat
     current = service.db.get(job["id"])
     assert launched and current["state"] == "staging"
     assert current["actual_device"] == "cpu"
+    service.logs.pop(job["id"]).close()
+    service.processes.clear()
+
+
+def install_fake_nvml(
+    monkeypatch,
+    *,
+    total=8 * 1024**3,
+    free=4 * 1024**3,
+    count=1,
+    processes=(),
+    init_error=None,
+    process_error=None,
+):
+    class NVMLError(Exception):
+        pass
+
+    module = SimpleNamespace(NVMLError=NVMLError)
+
+    def initialize():
+        if init_error:
+            raise init_error
+
+    def running(_handle):
+        if process_error:
+            raise process_error
+        return list(processes)
+
+    module.nvmlInit = initialize
+    module.nvmlDeviceGetCount = lambda: count
+    module.nvmlDeviceGetHandleByIndex = lambda index: index
+    module.nvmlDeviceGetMemoryInfo = lambda _handle: SimpleNamespace(
+        total=total, free=free, used=total - free
+    )
+    module.nvmlDeviceGetComputeRunningProcesses = running
+    monkeypatch.setitem(sys.modules, "pynvml", module)
+    return module
+
+
+def test_gpu_capacity_preserves_device_memory_when_process_usage_is_missing(
+    monkeypatch,
+):
+    from folderocr import resources
+
+    install_fake_nvml(
+        monkeypatch,
+        processes=[
+            SimpleNamespace(pid=10, usedGpuMemory=None),
+            SimpleNamespace(pid=11, usedGpuMemory=1024 * 1048576),
+            SimpleNamespace(pid=12, usedGpuMemory=-1),
+        ],
+    )
+    info = resources.gpu_capacity(0)
+    assert info["status"] == "ok" and info["error"] is None
+    assert info["total_mb"] == 8192 and info["available_mb"] == 4096
+    assert info["processes"] == {11: 1024}
+    assert info["processes_complete"] is False
+
+    install_fake_nvml(monkeypatch, process_error=RuntimeError("process query failed"))
+    info = resources.gpu_capacity(0)
+    assert info["status"] == "ok" and info["error"] is None
+    assert info["total_mb"] == 8192 and info["available_mb"] == 4096
+    assert info["processes"] == {}
+    assert info["processes_complete"] is False
+
+
+def test_gpu_capacity_distinguishes_no_device_from_nvml_failure(monkeypatch):
+    from folderocr import resources
+
+    install_fake_nvml(monkeypatch, count=0)
+    missing = resources.gpu_capacity(0)
+    assert missing["status"] == "no_device"
+    assert "No NVIDIA GPU" in missing["error"]
+    assert missing["total_mb"] == 0
+
+    install_fake_nvml(monkeypatch, init_error=RuntimeError("driver mismatch"))
+    failed = resources.gpu_capacity(0)
+    assert failed["status"] == "telemetry_error"
+    assert failed["error"].startswith("GPU telemetry unavailable")
+    assert "driver mismatch" in failed["error"]
+
+
+def test_telemetry_message_change_keeps_original_grace_period(paths):
+    from folderocr.service import GPU_TELEMETRY_RETRY_SECONDS, Service
+
+    service = Service(paths)
+
+    def failure(message):
+        return {
+            "total_mb": 0,
+            "available_mb": 0,
+            "processes": {},
+            "processes_complete": False,
+            "status": "telemetry_error",
+            "error": message,
+        }
+
+    status, message = service._check_gpu_telemetry(0, failure("NVML error one"))
+    assert status == "retrying" and message == "NVML error one"
+    state = service._gpu_telemetry[0]
+    state["since"] -= GPU_TELEMETRY_RETRY_SECONDS + 1
+    started = state["since"]
+    status, message = service._check_gpu_telemetry(0, failure("NVML error two"))
+    assert status == "expired" and message == "NVML error two"
+    assert service._gpu_telemetry[0]["since"] == started
+    assert service._gpu_telemetry[0]["message"] == "NVML error two"
+
+    status, message = service._check_gpu_telemetry(
+        0,
+        {
+            "total_mb": 8192,
+            "available_mb": 4096,
+            "processes": {},
+            "processes_complete": True,
+            "status": "ok",
+            "error": None,
+        },
+    )
+    assert status == "ok" and message is None
+    assert 0 not in service._gpu_telemetry
+
+
+def test_gpu_plan_treats_unknown_current_usage_as_pending(paths, db):
+    job = queued(paths, db)
+    job["actual_device"] = "gpu"
+    limits = {"cpu_cores": 16, "ram_total_mb": 65536, "ram_available_mb": 50000}
+    learned = {"ram_mb": 0, "gpu_mb": 0}
+    first, reason = plan(
+        job, limits, {"total_mb": 8192, "available_mb": 8192}, [], learned
+    )
+    assert first and not reason
+    active = [{**job, **first, "gpu_current_mb": None, "ram_current_mb": 0}]
+    selected, reason = plan(
+        job, limits, {"total_mb": 8192, "available_mb": 4096}, active, learned
+    )
+    assert selected is None
+    assert reason == "Waiting for GPU memory headroom"
+
+
+def test_resource_monitor_marks_unknown_gpu_usage(paths, monkeypatch):
+    from folderocr import resources, service as service_module
+
+    service = create_app(paths, background=False).state.service
+    job = queued(paths, service.db)
+    service.db.update(
+        job["id"],
+        state="processing",
+        actual_device="gpu",
+        execution=job["resources"],
+    )
+    service.processes[job["id"]] = SimpleNamespace(pid=1, poll=lambda: None)
+    monkeypatch.setattr(
+        resources,
+        "capacity",
+        lambda: {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 4096},
+    )
+    monkeypatch.setattr(
+        resources,
+        "gpu_capacity",
+        lambda index: {
+            "total_mb": 8192,
+            "available_mb": 4096,
+            "processes": {},
+            "processes_complete": False,
+            "status": "ok",
+            "error": None,
+        },
+    )
+    monkeypatch.setattr(
+        service_module.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            pid=pid,
+            children=lambda recursive: [],
+            memory_info=lambda: SimpleNamespace(rss=100 * 1048576),
+        ),
+    )
+    service._monitor_resources()
+    assert service.db.get(job["id"])["gpu_current_mb"] is None
+    service.processes.clear()
+
+
+@pytest.mark.parametrize("wanted", ["auto", "gpu"])
+def test_transient_gpu_telemetry_failure_waits_before_failure(paths, wanted, monkeypatch):
+    from folderocr import resources, service as service_module
+    from folderocr.service import Service
+
+    service = Service(paths)
+    service.gpu = {"state": "ready", "message": "ready"}
+    job = queued(paths, service.db)
+    service.db.update(job["id"], resources={**job["resources"], "device": wanted})
+    monkeypatch.setattr(
+        resources,
+        "capacity",
+        lambda: {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 4096},
+    )
+    info = {
+        "total_mb": 0,
+        "available_mb": 0,
+        "processes": {},
+        "processes_complete": False,
+        "status": "telemetry_error",
+        "error": "NVML temporarily failed",
+    }
+    monkeypatch.setattr(resources, "gpu_capacity", lambda index: info)
+    launched = []
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        service_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launched.append(args) or Process(),
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert current["state"] == "queued"
+    assert current["stage"] == "Waiting for GPU telemetry"
+    assert not launched
+    state = service._gpu_telemetry[0]
+    state["since"] -= service_module.GPU_TELEMETRY_RETRY_SECONDS + 1
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    if wanted == "gpu":
+        assert current["state"] == "failed"
+        assert current["stage"] == "GPU unavailable"
+        assert "NVML temporarily failed" in current["error"]
+        assert not launched
+    else:
+        assert launched and current["state"] == "staging"
+        assert current["actual_device"] == "cpu" and current["force_cpu"] is True
+        assert "telemetry unavailable" in current["fallback_reason"]
+        service.logs.pop(job["id"]).close()
+        service.processes.clear()
+
+
+def test_missing_gpu_fails_explicit_job_immediately(paths, monkeypatch):
+    from folderocr import resources, service as service_module
+    from folderocr.service import Service
+
+    service = Service(paths)
+    service.gpu = {"state": "ready", "message": "ready"}
+    job = queued(paths, service.db)
+    service.db.update(job["id"], resources={**job["resources"], "device": "gpu"})
+    monkeypatch.setattr(
+        resources,
+        "capacity",
+        lambda: {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 4096},
+    )
+    monkeypatch.setattr(
+        resources,
+        "gpu_capacity",
+        lambda index: {
+            "total_mb": 0,
+            "available_mb": 0,
+            "processes": {},
+            "processes_complete": False,
+            "status": "no_device",
+            "error": "No NVIDIA GPU at device index 0",
+        },
+    )
+    monkeypatch.setattr(
+        service_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: pytest.fail("Missing GPU must not launch a worker"),
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert current["state"] == "failed"
+    assert current["stage"] == "GPU unavailable"
+    assert "No NVIDIA GPU" in current["error"]
+
+
+def test_auto_job_falls_back_only_when_cpu_can_admit(paths, monkeypatch):
+    from folderocr import resources, service as service_module
+    from folderocr.service import Service
+
+    service = Service(paths)
+    service.gpu = {"state": "ready", "message": "ready"}
+    job = queued(paths, service.db)
+    limits = {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 900}
+    monkeypatch.setattr(resources, "capacity", lambda: dict(limits))
+    gpu = {
+        "total_mb": 8192,
+        "available_mb": 3000,
+        "processes": {},
+        "processes_complete": True,
+        "status": "ok",
+        "error": None,
+    }
+    monkeypatch.setattr(resources, "gpu_capacity", lambda index: gpu)
+    launched = []
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        service_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launched.append(args) or Process(),
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert not launched and current["state"] == "queued"
+    assert current["stage"] == "Waiting for GPU memory headroom"
+    assert current["gpu_wait_since"] > 0
+    service.db.update(
+        job["id"],
+        gpu_wait_since=time.time() - service_module.AUTO_GPU_WAIT_SECONDS - 1,
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert not launched and current["state"] == "queued"
+    assert not current.get("force_cpu")
+    assert "Waiting for RAM" in current["stage"]
+    limits["ram_available_mb"] = 4096
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert launched and current["state"] == "staging"
+    assert current["actual_device"] == "cpu" and current["force_cpu"] is True
+    assert "remained busy" in current["fallback_reason"]
+    service.logs.pop(job["id"]).close()
+    service.processes.clear()
+
+
+def test_auto_job_checks_local_gpu_usage_on_requested_device(paths, monkeypatch):
+    from folderocr import resources, service as service_module
+    from folderocr.service import Service
+
+    service = Service(paths)
+    service.gpu = {"state": "ready", "message": "ready"}
+    settings = service.db.settings()
+    settings.resources.concurrency = 2
+    settings.resources.gpu_concurrency = 2
+    service.db.save_settings(settings)
+    active = queued(paths, service.db, name="active-gpu1.pdf")
+    job = queued(paths, service.db, name="auto-gpu0.pdf")
+    service.db.update(
+        active["id"],
+        state="processing",
+        actual_device="gpu",
+        execution={
+            **active["resources"],
+            "gpu_device": 1,
+            "ocr_workers": 1,
+            "cpu_threads": 1,
+            "compression_workers": 1,
+        },
+        reservation={"ram_mb": 0, "gpu_mb": 0},
+    )
+    service.processes[active["id"]] = SimpleNamespace(pid=99, poll=lambda: None)
+    monkeypatch.setattr(
+        resources,
+        "capacity",
+        lambda: {"cpu_cores": 8, "ram_total_mb": 8192, "ram_available_mb": 4096},
+    )
+    gpu = {
+        "total_mb": 8192,
+        "available_mb": 3000,
+        "processes": {},
+        "processes_complete": True,
+        "status": "ok",
+        "error": None,
+    }
+    monkeypatch.setattr(resources, "gpu_capacity", lambda index: gpu)
+    launched = []
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        service_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launched.append(args) or Process(),
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert not launched and current["gpu_wait_since"] > 0
+    service.db.update(
+        job["id"],
+        gpu_wait_since=time.time() - service_module.AUTO_GPU_WAIT_SECONDS - 1,
+    )
+    service._schedule_locked(service.db.settings())
+    current = service.db.get(job["id"])
+    assert launched and current["actual_device"] == "cpu"
+    assert current["force_cpu"] is True
     service.logs.pop(job["id"]).close()
     service.processes.clear()
 

@@ -20,6 +20,7 @@ PROCESS_ID = re.compile(
 COMMODITY = re.compile(r"\b\d{2}-\d{2}-\d{4}\b")
 SECTION = re.compile(r"(?i)\bsect(?:ion)?[\s.:]*([IVX]+)\b")
 FORM_FOLIO = re.compile(r"(?i)\bp(?:g|age)?[\s.:]*(\d{1,3})\s+of\b")
+FENCED_JSON = re.compile(r"```[ \t]*([A-Za-z0-9_-]*)[ \t]*(?:\r?\n)?(.*?)```", re.S)
 
 
 def label(lines):
@@ -718,11 +719,26 @@ def assist_indexed(paths, db, job, plan, config, check, image_for):
 
 
 def read_json_response(response):
-    content = response["content"].strip()
-    fenced = re.match(r"^\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, re.I | re.S)
-    if fenced:
-        content = fenced[1]
-    result = json.loads(content)
+    content = response.get("content") if isinstance(response, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Provider returned no JSON content")
+    content = content.strip()
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        blocks = [
+            match[2].strip()
+            for match in FENCED_JSON.finditer(content)
+            if match[1].lower() in {"", "json"}
+        ]
+        if not blocks:
+            raise ValueError("Provider returned invalid JSON") from None
+        if len(blocks) != 1:
+            raise ValueError("Provider returned multiple JSON blocks") from None
+        try:
+            result = json.loads(blocks[0])
+        except json.JSONDecodeError:
+            raise ValueError("Provider returned invalid JSON") from None
     if not isinstance(result, dict):
         raise ValueError("Expected a JSON object")
     return result

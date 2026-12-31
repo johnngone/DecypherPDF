@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -18,6 +19,10 @@ from . import resources as protection
 from .config import Paths, Profile
 from .db import ACTIVE, TERMINAL, Database
 from .files import contained, fingerprint, supported
+
+AUTO_GPU_WAIT_SECONDS = 60
+GPU_TELEMETRY_RETRY_SECONDS = 30
+logger = logging.getLogger(__name__)
 
 
 def gpu_metrics():
@@ -101,6 +106,7 @@ class Service:
         self._instance_lock = None
         self._next_cleanup = 0
         self._verified_models = None
+        self._gpu_telemetry = {}
         self._resource_tick = 0
 
     def start(self):
@@ -365,6 +371,45 @@ class Service:
             except Exception as error:
                 self.loop_error = f"{type(error).__name__}: {error}"
 
+    def _check_gpu_telemetry(self, index, gpu):
+        error = gpu.get("error")
+        if not error and gpu.get("total_mb", 0) > 0:
+            if index in self._gpu_telemetry:
+                logger.info("GPU %s telemetry recovered", index)
+                del self._gpu_telemetry[index]
+            return "ok", None
+        if not error:
+            error = "GPU telemetry returned no memory data"
+        status = gpu.get("status", "telemetry_error")
+        state = self._gpu_telemetry.get(index)
+        if status == "no_device":
+            if (
+                state is None
+                or state.get("message") != error
+                or state.get("status") != status
+            ):
+                logger.warning("GPU %s unavailable: %s", index, error)
+                self._gpu_telemetry[index] = {
+                    "since": None,
+                    "message": error,
+                    "status": status,
+                }
+            return "no_device", error
+        now = time.monotonic()
+        if state is None or state.get("status") != "telemetry_error":
+            logger.warning("GPU %s telemetry failed: %s", index, error)
+            state = {"since": now, "message": error, "status": "telemetry_error"}
+            self._gpu_telemetry[index] = state
+        else:
+            if state.get("message") != error:
+                logger.warning("GPU %s telemetry failed: %s", index, error)
+                state["message"] = error
+            if state.get("since") is None:
+                state["since"] = now
+        if now - state["since"] < GPU_TELEMETRY_RETRY_SECONDS:
+            return "retrying", error
+        return "expired", error
+
     def _monitor_resources(self):
         limits, gpus, active = protection.capacity(), {}, []
         for job_id, process in list(self.processes.items()):
@@ -382,9 +427,14 @@ class Service:
                 index = job["execution"]["gpu_device"]
                 if index not in gpus:
                     gpus[index] = protection.gpu_capacity(index)
-                gpu = sum(gpus[index]["processes"].get(p.pid, 0) for p in tree)
+                    self._check_gpu_telemetry(index, gpus[index])
+                info = gpus[index]
+                if not info.get("processes_complete", True):
+                    gpu = None
+                else:
+                    gpu = sum(info.get("processes", {}).get(p.pid, 0) for p in tree)
             self.db.update(job_id, ram_current_mb=ram, gpu_current_mb=gpu)
-            if job["state"] == "processing":
+            if job["state"] == "processing" and gpu is not None:
                 workers = job["execution"]["ocr_workers"]
                 self.db.observe_resources(
                     protection.sample_key(job, job["actual_device"]),
@@ -506,45 +556,126 @@ class Service:
                 job = self.db.update(job["id"], fallback_reason=self.gpu["message"])
             active = [self.db.get(key) for key in self.processes]
             limits = protection.capacity()
-            gpu = (
-                protection.gpu_capacity(job["resources"]["gpu_device"])
-                if actual == "gpu"
-                else {}
-            )
-            job["actual_device"] = actual
-            selected, reason = protection.plan(
-                job,
-                limits,
-                gpu,
-                active,
-                self.db.resource_sample(protection.sample_key(job, actual)),
-            )
-            if (
-                selected is None
-                and reason == "Waiting for GPU memory headroom"
-                and actual == "gpu"
-                and wanted == "auto"
-                and not any(j["actual_device"] == "gpu" for j in active)
-            ):
-                if gpu["available_mb"] >= gpu["total_mb"] - max(
-                    512, gpu["total_mb"] * 0.1
-                ):
-                    job["actual_device"], actual = "cpu", "cpu"
-                    selected, reason = protection.plan(
-                        job,
+            gpu = {}
+            selected = reason = None
+            planned = False
+            if actual == "gpu":
+                index = job["resources"]["gpu_device"]
+                gpu = protection.gpu_capacity(index)
+                telemetry, telemetry_error = self._check_gpu_telemetry(index, gpu)
+                if telemetry != "ok":
+                    if telemetry == "retrying":
+                        changes = {"stage": "Waiting for GPU telemetry"}
+                        if job.get("gpu_wait_since"):
+                            changes["gpu_wait_since"] = 0
+                        if job["stage"] != changes["stage"] or len(changes) > 1:
+                            self.db.update(job["id"], **changes)
+                        continue
+                    if wanted == "gpu":
+                        self.db.update(
+                            job["id"],
+                            state="failed",
+                            stage="GPU unavailable",
+                            error=telemetry_error,
+                        )
+                        continue
+                    selected, cpu_reason = protection.plan(
+                        {**job, "actual_device": "cpu"},
                         limits,
                         {},
                         active,
-                        self.db.resource_sample(protection.sample_key(job, actual)),
+                        self.db.resource_sample(protection.sample_key(job, "cpu")),
+                    )
+                    planned = True
+                    if selected is not None:
+                        job = self.db.update(
+                            job["id"],
+                            force_cpu=True,
+                            fallback_reason=(
+                                "GPU telemetry unavailable; using CPU: "
+                                + telemetry_error
+                            ),
+                            gpu_wait_since=0,
+                        )
+                        job["actual_device"], actual, gpu = "cpu", "cpu", {}
+                    else:
+                        changes = {"stage": cpu_reason}
+                        if job.get("gpu_wait_since"):
+                            changes["gpu_wait_since"] = 0
+                        if job["stage"] != cpu_reason or len(changes) > 1:
+                            self.db.update(job["id"], **changes)
+                        continue
+            if not planned:
+                job["actual_device"] = actual
+                selected, reason = protection.plan(
+                    job,
+                    limits,
+                    gpu,
+                    active,
+                    self.db.resource_sample(protection.sample_key(job, actual)),
+                )
+            if (
+                selected is None
+                and not planned
+                and reason == "Waiting for GPU memory headroom"
+                and actual == "gpu"
+                and wanted == "auto"
+                and not any(
+                    j.get("actual_device") == "gpu"
+                    and (j.get("execution") or j["resources"])["gpu_device"]
+                    == job["resources"]["gpu_device"]
+                    for j in active
+                )
+            ):
+                idle = gpu["available_mb"] >= gpu["total_mb"] - max(
+                    512, gpu["total_mb"] * 0.1
+                )
+                wait_since = job.get("gpu_wait_since") or 0
+                now = time.time()
+                expired = bool(
+                    wait_since and now - wait_since >= AUTO_GPU_WAIT_SECONDS
+                )
+                if idle or expired:
+                    cpu_selected, cpu_reason = protection.plan(
+                        {**job, "actual_device": "cpu"},
+                        limits,
+                        {},
+                        active,
+                        self.db.resource_sample(protection.sample_key(job, "cpu")),
+                    )
+                    if cpu_selected is None:
+                        if job["stage"] != cpu_reason:
+                            self.db.update(job["id"], stage=cpu_reason)
+                        continue
+                    fallback_reason = (
+                        "GPU capacity below safe admission budget"
+                        if idle
+                        else (
+                            f"GPU remained busy for {AUTO_GPU_WAIT_SECONDS} "
+                            "seconds; using CPU"
+                        )
                     )
                     job = self.db.update(
                         job["id"],
-                        fallback_reason="GPU capacity below safe admission budget",
+                        fallback_reason=fallback_reason,
                         force_cpu=True,
+                        gpu_wait_since=0,
                     )
+                    job["actual_device"], actual = "cpu", "cpu"
+                    selected, reason = cpu_selected, None
+                elif not wait_since:
+                    job = self.db.update(job["id"], gpu_wait_since=now)
             if selected is None:
+                changes = {}
                 if job["stage"] != reason:
-                    self.db.update(job["id"], stage=reason)
+                    changes["stage"] = reason
+                if (
+                    reason != "Waiting for GPU memory headroom"
+                    and job.get("gpu_wait_since")
+                ):
+                    changes["gpu_wait_since"] = 0
+                if changes:
+                    self.db.update(job["id"], **changes)
                 continue
             roots = {"output": self.paths.output, "originals": self.paths.originals}
             directories = {
@@ -572,6 +703,7 @@ class Service:
                 resource_pressure=None,
                 ram_current_mb=0,
                 gpu_current_mb=0,
+                gpu_wait_since=0,
                 oom_count=protection.oom_kills(),
             )
             env = os.environ.copy()

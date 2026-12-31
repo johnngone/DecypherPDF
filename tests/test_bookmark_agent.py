@@ -90,8 +90,8 @@ def test_sol_inspects_and_revises_bookmarks(
     good = proposal("bearing", "Bearing Removal", 3, ["E2"], "L1")
     wrong = proposal("refit", "Reassembly", 3, ["E3"], "L1")
     fixed = proposal("refit", "Reassembly", 4, ["E3"], "L1")
-    draft = dict(bookmarks=[good, wrong], unresolved=[], reparent=[])
-    final = dict(bookmarks=[good, fixed], unresolved=[], reparent=[])
+    draft = dict(decision="generate", bookmarks=[good, wrong], unresolved=[], reparent=[])
+    final = dict(decision="generate", bookmarks=[good, fixed], unresolved=[], reparent=[])
     tools = [
         ("page_map", dict(first=1, count=5, step=1, images=True)),
         ("search_pages", dict(query="Bearing removal", first=2, last=5)),
@@ -235,7 +235,11 @@ def test_failed_bookmark_request_refunds_its_spending_reservation(paths, db, mon
         assistant,
         "request",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            ValueError("Provider returned HTTP 429.")
+            assistant.ProviderError(
+                "Provider rate limit reached (429). Try again shortly.",
+                status=429,
+                non_billable=True,
+            )
         ),
     )
     with pytest.raises(ValueError):
@@ -255,6 +259,181 @@ def test_failed_bookmark_request_refunds_its_spending_reservation(paths, db, mon
             "SELECT amount FROM spending WHERE job=?", ("failed-request",)
         ).fetchall()
     assert [row[0] for row in rows] == [0]
+
+
+def test_timed_out_bookmark_request_keeps_spending_reservation(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+                per_job=1,
+                monthly=10,
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            assistant.ProviderError("Provider unavailable (timed out).")
+        ),
+    )
+    with pytest.raises(ValueError):
+        assistant.chat_bookmark_response(
+            saved,
+            db,
+            {"id": "timed-out-request"},
+            {
+                "model": "deepseek-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 100,
+            },
+            1000,
+        )
+    with db.connection() as con:
+        rows = con.execute(
+            "SELECT amount FROM spending WHERE job=?", ("timed-out-request",)
+        ).fetchall()
+    assert [row[0] for row in rows] == [pytest.approx(0.00042)]
+
+
+def test_request_classifies_whether_a_failure_may_be_billable(paths, monkeypatch):
+    import socket
+    import urllib.error
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    url = "https://api.deepseek.com/chat/completions"
+    failures = [
+        (urllib.error.HTTPError(url, 401, "unauthorized", {}, None), True, 401),
+        (urllib.error.HTTPError(url, 402, "payment", {}, None), True, 402),
+        (urllib.error.HTTPError(url, 403, "forbidden", {}, None), True, 403),
+        (urllib.error.HTTPError(url, 429, "rate limited", {}, None), True, 429),
+        (urllib.error.HTTPError(url, 400, "bad request", {}, None), False, 400),
+        (urllib.error.HTTPError(url, 408, "timeout", {}, None), False, 408),
+        (urllib.error.HTTPError(url, 409, "conflict", {}, None), False, 409),
+        (urllib.error.HTTPError(url, 500, "server error", {}, None), False, 500),
+        (urllib.error.URLError(ConnectionRefusedError("refused")), True, None),
+        (urllib.error.URLError(socket.gaierror("name unavailable")), True, None),
+        (TimeoutError("timed out waiting for reply"), False, None),
+    ]
+
+    class FailingOpener:
+        def __init__(self, error):
+            self.error = error
+
+        def open(self, *args, **kwargs):
+            raise self.error
+
+    for failure, non_billable, status in failures:
+        monkeypatch.setattr(
+            assistant.urllib.request,
+            "build_opener",
+            lambda *args, failure=failure: FailingOpener(failure),
+        )
+        with pytest.raises(assistant.ProviderError) as raised:
+            assistant.request(saved, "chat/completions", {})
+        assert raised.value.non_billable is non_billable
+        assert raised.value.status == status
+
+
+def test_chat_bookmark_response_settles_reported_usage_before_validation(
+    paths, db, monkeypatch
+):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+                input_rate=1,
+                output_rate=10,
+                per_job=1,
+                monthly=10,
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: {
+            "choices": [],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 100},
+        },
+    )
+    with pytest.raises(ValueError, match="Unexpected provider response"):
+        assistant.chat_bookmark_response(
+            saved,
+            db,
+            {"id": "usage-on-failure"},
+            {
+                "model": "deepseek-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 100,
+            },
+            100,
+        )
+    with db.connection() as con:
+        rows = con.execute(
+            "SELECT amount FROM spending WHERE job=?", ("usage-on-failure",)
+        ).fetchall()
+    assert [row[0] for row in rows] == [pytest.approx(0.002)]
+
+
+def test_assistant_complete_uses_reported_chat_usage(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+                input_rate=1,
+                output_rate=10,
+                per_job=1,
+                monthly=10,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: {
+            "choices": [{"message": {"content": "Done."}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 50},
+        },
+    )
+    result = assistant.complete(
+        paths,
+        db,
+        {"id": "complete-usage"},
+        "Summarize this page.",
+        tools=False,
+    )
+    assert result["usage"]["input"] == 500
+    assert result["usage"]["output"] == 50
+    assert result["usage"]["cost"] == pytest.approx(0.001)
+    assert result["usage"]["estimated"] is False
+    with db.connection() as con:
+        rows = con.execute(
+            "SELECT amount FROM spending WHERE job=?", ("complete-usage",)
+        ).fetchall()
+    assert [row[0] for row in rows] == [pytest.approx(0.001)]
 
 
 def test_bookmark_budget_scales_with_pages_and_provider():
@@ -525,22 +704,520 @@ def test_offline_fallback_skips_weak_scan_and_leaves_note(paths, monkeypatch):
     assert note["content"].startswith("Automatic bookmarks skipped.")
 
 
-def test_wrapped_heading_with_interleaved_form_number_matches_observation():
+@pytest.mark.parametrize("code", ["LB.20797", "I.B.20797"])
+def test_wrapped_heading_with_interleaved_form_number_matches_observation(code):
     from folderocr import bookmark_agent
+    from folderocr.indexed_navigation import Line
 
+    lines = [
+        Line("DETAIL EXPLANATION OF CONTROL", 0.10, 0.55, 0.20),
+        Line(code, 0.78, 0.93, 0.225),
+        Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.65, 0.25),
+        Line("The control about to be described in detail", 0.10, 0.85, 0.34),
+    ]
     assert bookmark_agent.matches_observation(
-        "Detail Explanation of Control Operation for Diagram 227-D-826",
+        "Detail Explanation of Control Operation for Diagram 227-D-826", lines
+    )
+    assert not bookmark_agent.matches_observation(
+        "Detail Explanation of Control Operation for Diagram 760-C-238", lines
+    )
+
+
+def test_heading_block_rejects_scattered_extra_or_misaligned_lines():
+    from folderocr import bookmark_agent
+    from folderocr.indexed_navigation import Line
+
+    phrase = "Hydraulic Pressure Monitoring"
+    assert not bookmark_agent.matches_observation(
+        phrase,
         [
-            "DETAIL EXPLANATION OF CONTROL",
-            "LB.20797",
-            "OPERATION FOR DIAGRAM 227-D-826",
-            "The control about to be described in detail",
+            Line("HYDRAULIC CONTROLS", 0.10, 0.50, 0.20),
+            Line("PRESSURE GAUGE", 0.10, 0.50, 0.24),
+            Line("MONITORING RECORD", 0.10, 0.50, 0.28),
         ],
     )
     assert not bookmark_agent.matches_observation(
-        "Detail Explanation of Control Operation for Diagram 227-D-826",
-        ["DETAIL EXPLANATION OF CONTROL", "OPERATION FOR DIAGRAM 760-C-238"],
+        phrase,
+        [
+            Line("HYDRAULIC PRESSURE", 0.10, 0.50, 0.20),
+            Line("MONITORING PROCEDURE", 0.10, 0.60, 0.24),
+        ],
     )
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("HYDRAULIC PRESSURE", 0.05, 0.40, 0.20),
+            Line("MONITORING", 0.45, 0.65, 0.24),
+        ],
+    )
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("HYDRAULIC PRESSURE", 0.10, 0.15, 0.20),
+            Line("MONITORING", 0.17, 0.50, 0.24),
+        ],
+    )
+
+
+def test_heading_block_only_skips_one_out_of_column_form_code():
+    from folderocr import bookmark_agent
+    from folderocr.indexed_navigation import Line
+
+    phrase = "Detail Explanation of Control Operation for Diagram 227-D-826"
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("DETAIL EXPLANATION OF CONTROL", 0.10, 0.55, 0.20),
+            Line("LB.20797", 0.10, 0.30, 0.23),
+            Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.65, 0.26),
+        ],
+    )
+    assert not bookmark_agent.matches_observation(
+        phrase,
+        [
+            Line("DETAIL EXPLANATION OF CONTROL", 0.10, 0.55, 0.20),
+            Line("LB.20797", 0.78, 0.93, 0.22),
+            Line("NOTE", 0.70, 0.85, 0.24),
+            Line("OPERATION FOR DIAGRAM 227-D-826", 0.10, 0.65, 0.26),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected", "competitor", "code"),
+    [(17, 17, 7, "LB.20797"), (2, 2, 1, "I.B.20797")],
+)
+def test_heading_block_verifies_only_on_expected_page(
+    pages, expected, competitor, code
+):
+    from folderocr import bookmark_agent
+
+    def compact_page(*rows):
+        return {
+            "size_pt": [600, 800],
+            "lines": [
+                {
+                    "text": text,
+                    "quad": [
+                        [x, y],
+                        [(x + width), y],
+                        [(x + width), y + 16],
+                        [x, y + 16],
+                    ],
+                }
+                for text, x, y, width in rows
+            ],
+        }
+
+    def wrapped_page(drawing):
+        return compact_page(
+            ("DETAIL EXPLANATION OF CONTROL", 60, 160, 300),
+            (code, 480, 180, 90),
+            (f"OPERATION FOR DIAGRAM {drawing}", 60, 200, 360),
+        )
+
+    records = [page("Body page") for _ in range(pages)]
+    records[expected - 1] = wrapped_page("227-D-826")
+    records[competitor - 1] = wrapped_page("760-C-238")
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    document = bookmark_agent.Document(records, features, [], scanned, None, None)
+    expected_ref = document.observe(
+        expected, document.lines[expected - 1], [], None
+    )["evidence"]
+    competitor_ref = document.observe(
+        competitor, document.lines[competitor - 1], [], None
+    )["evidence"]
+    title = "Detail Explanation of Control Operation for Diagram 227-D-826"
+    assert document.supported(expected, title, title, "section", [expected_ref])
+    assert not document.supported(
+        competitor, title, title, "section", [competitor_ref]
+    )
+
+
+def test_heading_strings_are_hints_not_observation_evidence():
+    from folderocr import bookmark_agent
+
+    records = [page("Body text")]
+    features = [{}]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    ref = document.observe(
+        1, document.lines[0], ["Invented Heading Block"], None
+    )["evidence"]
+    assert not document.supported(
+        1, "Invented Heading Block", "Invented Heading Block", "section", [ref]
+    )
+
+
+def test_ordinary_heading_quote_requires_normalized_title_equivalence():
+    from folderocr import bookmark_agent
+
+    record = {
+        "size_pt": [600, 800],
+        "lines": [
+            {
+                "text": "DETAIL EXPLANATION",
+                "quad": [[60, 160], [360, 160], [360, 176], [60, 176]],
+            },
+            {
+                "text": "OF CONTROL OPERATION",
+                "quad": [[60, 190], [390, 190], [390, 206], [60, 206]],
+            },
+        ],
+    }
+    records = [record]
+    features = [{}]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    ref = document.observe(1, document.lines[0], [], None)["evidence"]
+    quote = "Detail Explanation of Control Operation"
+    assert document.supported(1, quote, quote, "section", [ref])
+    assert not document.supported(
+        1, "Detail Explanation of Control", quote, "section", [ref]
+    )
+
+
+def test_content_text_ignores_malformed_parts():
+    from folderocr import bookmark_agent
+
+    assert bookmark_agent.message_text(
+        {
+            "content": [
+                {"type": "text", "text": None},
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": 2},
+                "raw",
+                None,
+            ]
+        }
+    ) == "ok"
+    assert bookmark_agent.content_text(None) == ""
+    assert bookmark_agent.content_text("plain") == "plain"
+    assert bookmark_agent.output_text(
+        [
+            {
+                "type": "message",
+                "content": [
+                    {"type": "output_text", "text": None},
+                    {"type": "output_text", "text": "{}"},
+                ],
+            },
+            {"type": "reasoning", "content": "ignored"},
+            None,
+        ]
+    ) == "{}"
+
+
+def test_chat_provider_retries_once_after_malformed_json(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    calls = []
+
+    def mock_request(saved, route, payload):
+        assert route == "chat/completions"
+        calls.append(payload)
+        if len(calls) == 1:
+            return {
+                "choices": [
+                    {"message": {"content": [{"type": "text", "text": None}]}}
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        assert payload["response_format"] == {"type": "json_object"}
+        assert payload["messages"][-1]["role"] == "user"
+        assert "Return only the final bookmark plan" in payload["messages"][-1]["content"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "generate",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 150, "completion_tokens": 30},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    seeds = [[1, "Maintenance", 2]]
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-invalid-json"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        seeds,
+    )
+    assert len(calls) == 2
+    assert result["status"] == "checked"
+    assert result["outline"] == seeds
+    assert "message" not in result
+
+
+def test_sol_provider_retries_once_after_malformed_json(paths, db, monkeypatch):
+    settings(paths)
+    calls = []
+
+    def mock_request(saved, route, payload):
+        assert route == "responses"
+        calls.append(payload)
+        if len(calls) == 1:
+            return response(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": None}],
+                }
+            )
+        assert payload["tool_choice"] == "none"
+        assert payload["input"][-1]["role"] == "user"
+        assert "Return only the final bookmark plan" in payload["input"][-1]["content"]
+        return response(
+            reply(
+                {
+                    "decision": "generate",
+                    "bookmarks": [],
+                    "unresolved": [],
+                    "reparent": [],
+                }
+            )
+        )
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    seeds = [[1, "Maintenance", 2]]
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "sol-invalid-json"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        seeds,
+    )
+    assert len(calls) == 2
+    assert result["status"] == "checked"
+    assert result["outline"] == seeds
+    assert "message" not in result
+
+
+def test_invalid_bookmark_plan_is_not_retried_as_invalid_json(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    calls = []
+
+    def mock_request(saved, route, payload):
+        calls.append(payload)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "generate",
+                                "bookmarks": "not a list",
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-invalid-plan"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        [],
+    )
+    assert len(calls) == 1
+    assert result["status"] == "unavailable"
+    assert "invalid bookmark plan" in result["message"]
+    assert "invalid JSON" not in result["message"]
+
+
+def test_invalid_bookmark_decision_type_is_reported(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+
+    def mock_request(saved, route, payload):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": [],
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-list-decision"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        [],
+    )
+    assert result["status"] == "unavailable"
+    assert "invalid bookmark plan" in result["message"]
+    assert "decision" in result["message"]
+
+
+def test_review_warnings_survive_without_a_kept_outline(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+
+    def mock_request(saved, route, payload):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "generate",
+                                "bookmarks": [
+                                    proposal(
+                                        "unsupported",
+                                        "Unsupported Heading",
+                                        2,
+                                        ["E1"],
+                                    )
+                                ],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = navigation.assist(
+        paths,
+        db,
+        {"id": "qwen-warning-only"},
+        [page(title) for title in TITLES],
+        [{} for _ in TITLES],
+        [],
+    )
+    assert result["status"] == "review"
+    assert result["outline"] == []
+    assert result["needs_review"] == [[1, "Unsupported Heading", 2]]
+    assert "reason" not in result
+
+
+def test_invalid_json_retry_respects_call_budget(paths, db, monkeypatch):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    calls = []
+
+    def mock_request(saved, route, payload):
+        calls.append(payload)
+        return {
+            "choices": [{"message": {"content": "not JSON at all"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    records = [page(title) for title in TITLES]
+    features = [{} for _ in TITLES]
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "no-retry-budget"},
+        records,
+        features,
+        [],
+        navigation.scan(records, features),
+        lambda: None,
+        None,
+        None,
+        calls=1,
+    )
+    assert len(calls) == 1
+    assert result["status"] == "unavailable"
+    assert "invalid JSON" in result["message"]
 
 
 def test_chat_batches_independent_inspection_calls(paths, db, monkeypatch):
@@ -737,6 +1414,7 @@ def test_worker_writes_verified_sol_navigation(paths, monkeypatch):
         return response(
             reply(
                 dict(
+                    decision="generate",
                     bookmarks=[
                         proposal("main", TITLES[1], 2, ["E1"]),
                         proposal("bearing", TITLES[2], 3, ["E2"], "main"),

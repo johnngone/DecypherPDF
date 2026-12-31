@@ -245,6 +245,7 @@ class Database:
             "resource_events": [],
             "resource_adjustments": {},
             "retry_at": 0,
+            "gpu_wait_since": 0,
             "ram_required_mb": 0,
             "disk_required_mb": 0,
             "image_dpi": selected["image_dpi"] or settings.image_dpi,

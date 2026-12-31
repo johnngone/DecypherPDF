@@ -961,6 +961,7 @@ def main():
                 stage="GPU failed; queued on CPU",
                 fallback_reason=str(error),
                 force_cpu=True,
+                gpu_wait_since=0,
             )
         else:
             db.update(
