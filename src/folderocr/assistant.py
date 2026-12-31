@@ -344,6 +344,8 @@ def _request_with_refund(saved, db, reservation, route, payload, timeout=None):
 
 
 def reserve_spending(db, job, config, estimate):
+    if config.mode == "local":
+        return None
     with db.connection(True) as con:
         con.execute(
             "CREATE TABLE IF NOT EXISTS spending(job TEXT,month TEXT,amount REAL)"
@@ -365,6 +367,8 @@ def reserve_spending(db, job, config, estimate):
 
 
 def settle_spending(db, reservation, amount):
+    if reservation is None:
+        return
     with db.connection(True) as con:
         con.execute("UPDATE spending SET amount=? WHERE rowid=?", (amount, reservation))
 

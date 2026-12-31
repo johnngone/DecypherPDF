@@ -318,6 +318,82 @@ def test_timed_out_bookmark_request_keeps_spending_reservation(paths, db, monkey
     assert [row[0] for row in rows] == [pytest.approx(0.00042)]
 
 
+def test_local_assistant_request_creates_no_spending_row(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: {
+            "choices": [{"message": {"content": "Done."}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        },
+    )
+    result = assistant.complete(
+        paths,
+        db,
+        {"id": "local-no-ledger"},
+        "Summarize this page.",
+        tools=False,
+    )
+    assert result["usage"]["cost"] == 0
+    with db.connection() as con:
+        table = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='spending'"
+        ).fetchone()
+    assert table is None
+
+
+def test_cloud_zero_estimate_reservation_settles_reported_usage(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="cloud",
+                url="https://api.deepseek.com",
+                model="deepseek-flash",
+                input_rate=1,
+                output_rate=10,
+                per_job=1,
+                monthly=10,
+            )
+        ),
+    )
+    saved = assistant.load(paths)
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: {
+            "choices": [{"message": {"content": "Done."}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 100},
+        },
+    )
+    assistant.chat_bookmark_response(
+        saved,
+        db,
+        {"id": "zero-estimate"},
+        {
+            "model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        0,
+    )
+    with db.connection() as con:
+        rows = con.execute(
+            "SELECT amount FROM spending WHERE job=?", ("zero-estimate",)
+        ).fetchall()
+    assert [row[0] for row in rows] == [pytest.approx(0.002)]
+
+
 def test_request_classifies_whether_a_failure_may_be_billable(paths, monkeypatch):
     import socket
     import urllib.error
