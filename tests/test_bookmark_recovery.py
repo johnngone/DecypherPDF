@@ -1,6 +1,4 @@
-import json
-
-from folderocr import assistant, bookmark_recovery, navigation
+from folderocr import bookmark_recovery, navigation
 
 
 def page(*printed, kind=None, size=(600, 800)):
@@ -101,45 +99,3 @@ def test_contents_rows_pair_numbers_and_titles_in_a_column():
         (3, "Cutout Switch"),
         (4, "Motor Controller"),
     ]
-
-
-def test_assist_chooser_is_wired_and_uses_system_prompt(monkeypatch):
-    from folderocr.bookmark_chooser import CHOOSER_SYSTEM
-    from folderocr.bookmark_evidence import build_pool
-
-    records = [
-        page(("Sample Pump Manual", 200, 80, 240)),
-        page(("Pump Disassembly", 70, 100, 180)),
-        page(("Replacing the Shaft Seal", 70, 140, 190)),
-        page(("Periodic Inspection", 70, 100, 190)),
-        page(("Lubrication Schedule", 70, 100, 190)),
-        page(("Storage", 70, 100, 100)),
-    ]
-    features = [{}] * len(records)
-    scanned = navigation.scan(records, features)
-    cards, _ = build_pool(records, features, [], scanned, [])
-    target = next(
-        candidate
-        for card in cards
-        for candidate in card["candidates"]
-        if "Disassembly" in candidate["title"]
-    )
-    seen = []
-
-    def complete(paths, db, job, prompt, **kwargs):
-        seen.append(kwargs)
-        return {
-            "content": json.dumps({"bookmarks": [{"id": target["id"]}]}),
-            "usage": {"input": 100, "output": 20, "cost": 0.001},
-        }
-
-    monkeypatch.setattr(assistant, "complete", complete)
-    result = navigation.assist_chooser(
-        None, None, {}, records, features, [], {"mode": "local"}, lambda: None,
-    )
-    assert len(seen) == 1
-    assert seen[0]["system_prompt"] == CHOOSER_SYSTEM
-    assert 0 < seen[0]["timeout"] <= 90
-    assert result["status"] == "applied"
-    assert [row[1] for row in result["verified"]] == [target["title"]]
-    assert result["usage"] == {"input": 100, "output": 20, "cost": 0.001}

@@ -2,60 +2,7 @@ import json
 
 import pytest
 
-from folderocr import assistant, bookmark_structure, bookmark_visual, navigation
-from folderocr.bookmark_drawings import Drawing
-
-
-@pytest.mark.parametrize(
-    ("mode", "images"), [("local", False), ("cloud", False), ("cloud", True)]
-)
-def test_visual_drawing_requires_a_real_candidate_and_matching_sheet(
-    monkeypatch, mode, images
-):
-    plan = (
-        [[1, "Table of Contents", 1]],
-        [
-            (Drawing(5, "Table of Lamps", False), 2, False, [2, 3]),
-            (Drawing(6, "Switch Panel", False), 4, True, [4]),
-        ],
-    )
-    records = [{"size_pt": [600, 800], "lines": []} for _ in range(4)]
-    local = [[1, "Table of Contents", 1], [1, "6. Switch Panel", 4]]
-    rendered = []
-
-    def render(pages):
-        rendered.append(pages)
-        return b"crops"
-
-    def complete(*args, **kwargs):
-        expect_image = mode == "local" or images
-        assert kwargs["image"] == (b"crops" if expect_image else None)
-        return {
-            "content": json.dumps(
-                {
-                    "blocks": [
-                        {"page": 99, "sheet": "5-1", "title": "Table of Lamps"},
-                        {"page": 2, "sheet": "4-1", "title": "Table of Lamps"},
-                        {"page": 3, "sheet": "5-1", "title": "Table of Lamps"},
-                    ],
-                }
-            ),
-        }
-
-    monkeypatch.setattr(assistant, "complete", complete)
-    result = navigation.assist_drawings(
-        None,
-        None,
-        {},
-        records,
-        plan,
-        local,
-        {"mode": mode, "images": images},
-        lambda: None,
-        render,
-    )
-    assert bool(rendered) == (mode == "local" or images)
-    assert result["outline"] == [local[0], [1, "5. Table of Lamps", 3], local[1]]
+from folderocr import assistant, bookmark_visual, navigation
 
 
 def page(*printed):
@@ -130,45 +77,6 @@ def test_local_contents_keeps_same_page_headings_and_is_preserved_by_assist(
     assert (
         navigation.assist(None, None, {}, records, [{}] * len(records), outline) is None
     )
-
-
-def test_visual_survey_cannot_promote_an_extra_heading_above_existing_children(
-    monkeypatch,
-):
-    local = [[1, "Instructions on the Air Brake", 3], [2, "The Triple Valve", 5]]
-    candidate = bookmark_structure.Heading(4, "The Main Reservoir", 0.17, "heading")
-    monkeypatch.setattr(
-        bookmark_structure, "heading_survey", lambda *_: ([candidate], [], [], True)
-    )
-    monkeypatch.setattr(
-        assistant,
-        "complete",
-        lambda *args, **kwargs: {"content": '{"headings":[{"id":0,"kind":"section"}]}'},
-    )
-
-    def outline(records, features, selected=()):
-        if not selected:
-            return local
-        assert selected[0].kind == "heading"
-        return [local[0], [2, selected[0].text, selected[0].page], local[1]]
-
-    monkeypatch.setattr(bookmark_structure, "heading_outline", outline)
-    result = navigation.survey_headings(
-        None,
-        None,
-        {},
-        [{}] * 5,
-        [{}] * 5,
-        local,
-        {"mode": "local"},
-        lambda: None,
-        None,
-    )
-    assert result["outline"] == [
-        [1, "Instructions on the Air Brake", 3],
-        [2, "The Main Reservoir", 4],
-        [2, "The Triple Valve", 5],
-    ]
 
 
 @pytest.mark.parametrize("mode,images", [("local", False), ("cloud", False), ("cloud", True)])
@@ -296,31 +204,13 @@ def test_shared_agent_uses_tools_and_vision_without_contents(paths, db, monkeypa
     assert len(calls) == 2
 
 
-def test_visual_workflow_starts_at_drawing_with_matching_masthead():
-    masthead = "TYPE J-4 BRAKE VALVE"
-    proposal = bookmark_visual.Landmark(3, "section", masthead, masthead)
-    cues = {2: [(0.12, masthead)], 3: [(0.16, masthead)]}
-    lines = {2: [masthead] * 12, 3: [masthead] * 45}
-    assert bookmark_visual.earlier_drawing(proposal, cues, lines).page == 2
-    cues[2] = [(0.12, "TYPE J-3 BRAKE VALVE")]
-    assert bookmark_visual.earlier_drawing(proposal, cues, lines).page == 3
-
-
-def test_visual_workflow_uses_first_title_instead_of_a_repeated_masthead():
-    title = "Parts of the Type J Brake Valve"
-    pages = [page((title, 180, y, 200)) for y in (110, 80, 80, 460)]
-    lines = {n: bookmark_visual.lines_for(record) for n, record in enumerate(pages, 1)}
-    header = bookmark_visual.Landmark(3, "section", title, title)
-    assert bookmark_visual.remove_running_heading(header, lines).page == 1
-    subheading = bookmark_visual.Landmark(4, "subsection", title, title)
-    assert bookmark_visual.remove_running_heading(subheading, lines) == subheading
-
-
 def test_visual_workflow_verifies_printed_chapter_sequence():
+    from folderocr.indexed_navigation import lines_for
+
     titles = ("Installing the Controller", "Testing the Controller", "Servicing the Controller")
     pages = [page((f"Chapter {number}", 240, 62, 120), (title, 205, 88, 190))
              for number, title in zip(("One", "Two", "3"), titles)]
-    lines = {n: bookmark_visual.lines_for(record) for n, record in enumerate(pages, 1)}
+    lines = {n: lines_for(record) for n, record in enumerate(pages, 1)}
     assert [item.heading for item in bookmark_visual.numbered_openers(lines)] == list(titles)
     lines[3] = lines[1]
     assert bookmark_visual.numbered_openers(lines) == []

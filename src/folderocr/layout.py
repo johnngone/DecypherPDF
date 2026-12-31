@@ -4,7 +4,7 @@ import io
 import math
 
 import pymupdf as fitz
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 
 def first_cover_is_preferred(open_page, last):
@@ -57,27 +57,6 @@ def contact_sheet(open_page, numbers, small=False):
     return data.getvalue()
 
 
-def bookmark_crops(doc, targets):
-    """Show the visible destination heading and printed footer for each candidate."""
-    width, height = 600, 260
-    sheet = Image.new("RGB", (width, height * len(targets)), "#eeebef")
-    draw = ImageDraw.Draw(sheet)
-    for i, (number, y) in enumerate(sorted(targets.items())):
-        page = doc[number - 1]
-        box = page.rect
-        y = min(1, max(0, y))
-        draw.text((8, i * height + 6), f"PDF page {number}", fill="#301630", font_size=16)
-        for at, start, end in [(28, max(0, y - 0.07), min(1, y + 0.09)), (185, 0.89, 1)]:
-            clip = fitz.Rect(box.x0, box.y0 + start * box.height, box.x1, box.y0 + end * box.height)
-            scale = min((width - 16) / clip.width, (150 if at == 28 else 69) / clip.height)
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
-            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            sheet.paste(image, ((width - pix.width) // 2, i * height + at))
-    data = io.BytesIO()
-    sheet.save(data, "PNG")
-    return data.getvalue()
-
-
 def bookmark_overview(doc, pages):
     """Show full scanned pages at a readable size, with explicit PDF page labels."""
     turns = pages if isinstance(pages, dict) else {}
@@ -125,38 +104,6 @@ def bookmark_region(doc, number, box, clockwise):
     sheet = Image.new("RGB", (detail.width, detail.height + 28), "white")
     ImageDraw.Draw(sheet).text((6, 4), f"PDF {number} · selected detail", fill="#301630", font_size=16)
     sheet.paste(detail, (0, 28))
-    data = io.BytesIO()
-    sheet.save(data, "PNG")
-    return data.getvalue()
-
-
-def drawing_title_crops(doc, rotations):
-    """Render the lower title blocks after correcting their reading direction."""
-    width, height = 860, 255
-    sheet = Image.new("RGB", (width, height * len(rotations)), "white")
-    draw = ImageDraw.Draw(sheet)
-    for i, (number, turns) in enumerate(sorted(rotations.items())):
-        page = doc[number - 1]
-        box = page.rect
-        # The lower-right title box in reading coordinates can be on any of
-        # the four edges of a scan. Crop before rendering to limit memory.
-        edge = .76 if len(rotations) == 1 else .80
-        relative = ((.53, edge, 1, 1), (0, .53, 1 - edge, 1), (0, 0, .47, 1 - edge), (edge, 0, 1, .47))[turns]
-        x0, y0, x1, y1 = relative
-        clip = fitz.Rect(
-            box.x0 + x0 * box.width, box.y0 + y0 * box.height,
-            box.x0 + x1 * box.width, box.y0 + y1 * box.height,
-        )
-        scale = 1550 / max(clip.width, clip.height)
-        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
-        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        image = image.rotate(turns * 90, expand=True)
-        if len(rotations) == 1:
-            image = ImageOps.autocontrast(image.convert("L"), cutoff=1).convert("RGB")
-        image.thumbnail((width - 16, height - 28))
-        y = i * height
-        draw.text((9, y + 3), f"PDF {number}", fill="#26182a", font_size=19)
-        sheet.paste(image, (8, y + 25))
     data = io.BytesIO()
     sheet.save(data, "PNG")
     return data.getvalue()

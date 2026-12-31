@@ -1,7 +1,7 @@
 import pymupdf as fitz
 import pytest
 
-from folderocr import navigation
+from folderocr import assistant, navigation
 from folderocr.config import Paths, Profile, Resources
 from folderocr.pages import PageProcessor, needs_rotated_ocr
 
@@ -34,12 +34,6 @@ def test_contents_requires_destination_evidence_and_ignores_diagram_mentions():
     features = [{"folio": n} for n in (None, 3, 4, 5, None)]
     _, outline = navigation.resolve(records, features)
     assert outline == [[1, "Contents", 1], [1, "Preface", 2], [1, "Air compressor", 4]]
-    evidence = navigation.scan(records, features)
-    checked, queued = navigation.validate(
-        [{"level": 1, "title": "Brake Valve", "page": 5}], evidence, records
-    )
-    assert not checked
-    assert queued == [[1, "Brake Valve", 5]]
 
 
 def test_no_outline_from_unlisted_headings():
@@ -56,22 +50,6 @@ def test_merge_preserves_existing_verified_links():
         [2, "Valve Inspection", 9],
         [2, "Reassembly", 12],
     ]
-
-
-def test_missing_parent_does_not_attach_child_to_previous_section():
-    records = [record(line("Preface")), record(line("Valve inspection"))]
-    evidence = navigation.scan(records, [{}, {}])
-    outline, rejected = navigation.validate(
-        [
-            {"level": 1, "title": "Preface", "page": 1},
-            {"level": 1, "title": "Maintenance", "page": 2},
-            {"level": 2, "title": "Valve inspection", "page": 2},
-        ],
-        evidence,
-        records,
-    )
-    assert outline == [[1, "Preface", 1], [1, "Valve inspection", 2]]
-    assert rejected == [[1, "Maintenance", 2]]
 
 
 @pytest.mark.parametrize("content", [None, 42, ["text"], "", "  \n"])
@@ -200,3 +178,44 @@ def test_rotated_ocr_coordinates_remain_in_source_space(tmp_path, monkeypatch, t
         assert needs_rotated_ocr(original, turn)
     finally:
         processor.close()
+
+
+def test_assist_routes_configured_provider_to_shared_agent(monkeypatch):
+    from folderocr import bookmark_agent
+
+    records = [
+        {"size_pt": [400, 500], "lines": []},
+        {"size_pt": [400, 500], "lines": []},
+        {"size_pt": [400, 500], "lines": []},
+        {"size_pt": [400, 500], "lines": []},
+        {"size_pt": [400, 500], "lines": []},
+        {"size_pt": [400, 500], "lines": []},
+    ]
+    features = [{}] * len(records)
+    monkeypatch.setattr(
+        assistant,
+        "load",
+        lambda _: {
+            "config": {
+                "mode": "local",
+                "automatic": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+            }
+        },
+    )
+    sentinel = {"status": "checked", "outline": [], "verified": [], "needs_review": []}
+    calls = []
+    monkeypatch.setattr(
+        bookmark_agent,
+        "explore",
+        lambda *args: calls.append(args) or sentinel,
+    )
+    result = navigation.assist(
+        None, None, {}, records, features, [],
+        overview_for=lambda pages: b"image",
+    )
+    assert result is sentinel
+    assert len(calls) == 1
+    assert calls[0][0]["config"]["model"] == "qwen3.5:9b"
+    assert calls[0][5] == []

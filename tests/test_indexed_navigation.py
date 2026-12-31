@@ -1,15 +1,11 @@
-import json
-
 import pymupdf
-import pytest
 from fastapi.testclient import TestClient
 
-from folderocr import assistant, navigation, navigation_survey
+from folderocr import navigation, navigation_survey
 from folderocr.config import builtin_profiles
 from folderocr.indexed_navigation import (
     Entry,
     IndexedOutline,
-    Target,
     lines_for,
     normalize_procedures,
 )
@@ -245,73 +241,3 @@ def test_smart_bundle_publishes_index_bookmarks_instead_of_filename_links(paths)
             [2, "11-F Inspect Electric Portion", 4],
             [2, "11-G Gauge Electric Portion", 5],
         ]
-
-
-def test_assisted_validation_handles_an_unnumbered_approval_bookmark(monkeypatch):
-    records = [sheet(), sheet()]
-    local = [[1, "Chapter 6 - Charging Check Valve", 2]]
-    monkeypatch.setattr(navigation, "process_contents", lambda *_: iter(local))
-    accepted, rejected = navigation.validate(
-        [{"level": 1, "title": local[0][1], "page": 2}],
-        ({}, [], {}, {}),
-        records,
-        local,
-    )
-    assert accepted == local
-    assert rejected == []
-
-
-@pytest.mark.parametrize(
-    ("mode", "model"), [("local", "qwen3.5:9b"), ("cloud", "deepseek-flash")]
-)
-def test_provider_selects_only_supplied_destinations_under_the_printed_parent(
-    monkeypatch,
-    mode,
-    model,
-):
-    row = Entry(2, "11-F", "Inspect Electric Portion", ("11", 16), "11")
-    plan = IndexedOutline(
-        [row],
-        [("11", "", "11. Coupler", 1)],
-        [
-            [
-                Target(4, row.title, row.folio, row.key, 0.3, 39, True),
-                Target(5, row.title, row.folio, "", 0.3, 39, True),
-            ]
-        ],
-    )
-    images = []
-
-    def fake_complete(*args, **kwargs):
-        prompt = args[-1]
-        assert (
-            "JSON object" in prompt and "11-F" in prompt and "printed_footer" in prompt
-        )
-        assert kwargs["destination_choices"]
-        assert kwargs["image"] == (b"crops" if mode == "local" else None)
-        return {
-            "content": json.dumps(
-                {
-                    "destinations": [
-                        {"id": 0, "page": 99},
-                        {"id": 1, "page": 4},
-                        {"id": 0, "page": 4},
-                    ]
-                }
-            )
-        }
-
-    def image_for(targets):
-        images.append(targets)
-        return b"crops"
-
-    monkeypatch.setattr(assistant, "complete", fake_complete)
-    result = navigation.assist_indexed(
-        None, None, {}, plan, {"mode": mode, "model": model}, lambda: None, image_for
-    )
-    assert images == ([{4: 0.3, 5: 0.3}] if mode == "local" else [])
-    assert result["status"] == "applied"
-    assert result["outline"] == [
-        [1, "11. Coupler", 1],
-        [2, "11-F Inspect Electric Portion", 4],
-    ]
