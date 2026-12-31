@@ -213,6 +213,15 @@ TOOLS = (
 
 
 @dataclass(frozen=True)
+class EvidenceLine:
+    text: str | None
+    x: float
+    right: float
+    y: float
+    original: str = ""
+
+
+@dataclass(frozen=True)
 class Observation:
     page: int
     lines: tuple
@@ -246,6 +255,8 @@ def matches_observation(phrase, lines):
     """Match one OCR line or up to four aligned lines in a heading block."""
     ordered = sorted(lines, key=lambda line: (line.y, line.x))
     for index, anchor in enumerate(ordered):
+        if not isinstance(anchor.text, str):
+            continue
         if same_title(phrase, anchor.text):
             return True
         block = [anchor]
@@ -257,6 +268,8 @@ def matches_observation(phrase, lines):
             if next_index >= len(ordered):
                 break
             line = ordered[next_index]
+            text = line.text if isinstance(line.text, str) else None
+            code = text if text is not None else getattr(line, "original", "")
             aligned = (
                 abs(line.x - anchor.x) <= HEADING_COLUMN_TOLERANCE
                 and min(anchor.right, line.right) - max(anchor.x, line.x)
@@ -268,7 +281,8 @@ def matches_observation(phrase, lines):
                 if (
                     not skipped
                     and pending_skip is None
-                    and form_code(line.text)
+                    and code
+                    and form_code(code)
                     and (line.right <= left or line.x >= right)
                     and next_index + 1 < len(ordered)
                 ):
@@ -276,6 +290,8 @@ def matches_observation(phrase, lines):
                     pending_skip = line
                     last_index = next_index
                     continue
+                break
+            if text is None:
                 break
             gap = line.y - block[-1].y
             limit = HEADING_SKIP_GAP if pending_skip else HEADING_LINE_GAP
@@ -339,6 +355,7 @@ class Document:
             chain.append(key)
         self.local = local
         self.observations = {}
+        self._evidence_counter = 0
         self.reviewed = None
 
     def page(self, number):
@@ -416,8 +433,22 @@ class Document:
         return result
 
     def observe(self, n, lines, headings, image=None):
-        key = f"E{len(self.observations) + 1}"
-        self.observations[key] = Observation(n, tuple(lines), image)
+        self._evidence_counter += 1
+        key = f"E{self._evidence_counter}"
+        self.observations[key] = Observation(
+            n,
+            tuple(
+                EvidenceLine(
+                    navigation.excerpt(line.text),
+                    line.x,
+                    line.right,
+                    line.y,
+                    line.text,
+                )
+                for line in lines
+            ),
+            image,
+        )
         return dict(
             page=n,
             evidence=key,
@@ -429,7 +460,7 @@ class Document:
             ],
         )
 
-    def dispatch(self, name, args, progress=None):
+    def dispatch(self, name, args, progress=None, allowed=None):
         if name == "search_pages":
             return self.search(**args, progress=progress), None
         if name == "page_map":
@@ -498,7 +529,7 @@ class Document:
             )
             return {"region": detail, "images": image is not None}, image
         if name == "review_outline":
-            self.reviewed = self.verify(args)
+            self.reviewed = self.verify(args, allowed=allowed)
             outline, issues = self.reviewed
             return {
                 "outline_size": len(outline),
@@ -542,33 +573,41 @@ class Document:
                 del self.observations[key]
                 continue
             old = self.observations[key]
-            lines = []
-            cursor = 0
             original = list(old.lines)
+            visible = {}
+            cursor = 0
             ocr = shown[key].get("ocr")
             for row in ocr if isinstance(ocr, list) else []:
                 if not (isinstance(row, list) and len(row) >= 3):
                     continue
-                target = (row[0], row[1], row[2])
+                target = (row[0], row[1])
                 while cursor < len(original):
                     line = original[cursor]
                     cursor += 1
-                    if (
-                        round(line.x, 2),
-                        round(line.y, 2),
-                        navigation.excerpt(line.text),
-                    ) == target:
-                        lines.append(line)
+                    if (round(line.x, 2), round(line.y, 2)) == target:
+                        visible[cursor - 1] = row[2]
                         break
             self.observations[key] = Observation(
-                old.page, tuple(lines), old.image if keep_image else None
+                old.page,
+                tuple(
+                    EvidenceLine(
+                        visible.get(index),
+                        line.x,
+                        line.right,
+                        line.y,
+                        line.original,
+                    )
+                    for index, line in enumerate(original)
+                ),
+                old.image if keep_image else None,
             )
 
-    def supported(self, page, title, quote, role, refs):
+    def supported(self, page, title, quote, role, refs, allowed=None):
         observations = [
             (key, self.observations[key])
             for key in dict.fromkeys(refs)
             if key in self.observations
+            and (allowed is None or key in allowed)
         ]
         here = [item for _, item in observations if item.page == page]
         if not here:
@@ -600,6 +639,7 @@ class Document:
             word
             for item in supporting
             for line in item.lines
+            if isinstance(line.text, str)
             for word in heading_key(line.text).split()
         }
         generic = {
@@ -641,7 +681,7 @@ class Document:
                 return page - 1 in nearby
         return False
 
-    def revise_parents(self, changes, nodes, issues):
+    def revise_parents(self, changes, nodes, issues, allowed=None):
         for row in changes[:100]:
             if (
                 not isinstance(row, dict)
@@ -663,6 +703,7 @@ class Document:
                 self.observations[ref].page
                 for ref in refs[:12]
                 if ref in self.observations
+                and (allowed is None or ref in allowed)
             }
             node = nodes[key]
             if (
@@ -677,7 +718,7 @@ class Document:
                 nodes[key] = node
                 issues.append([1, node["title"], node["page"]])
 
-    def verify(self, plan):
+    def verify(self, plan, allowed=None):
         validate_plan_shape(plan)
         if plan["decision"] == "skip":
             return self.local, []
@@ -738,7 +779,7 @@ class Document:
             ):
                 issues.append([1, title, n])
                 continue
-            if not self.supported(n, title, quote, role, refs):
+            if not self.supported(n, title, quote, role, refs, allowed=allowed):
                 issues.append([1, title, n])
                 continue
             nodes[key] = dict(id=key, parent_id=parent, page=n, title=title)
@@ -748,7 +789,7 @@ class Document:
                 issues.append([1, title, n])
             else:
                 added.append((role, n))
-        self.revise_parents(changes, nodes, issues)
+        self.revise_parents(changes, nodes, issues, allowed=allowed)
         for item in uncertainties[:50]:
             if (
                 isinstance(item, dict)
@@ -1157,8 +1198,13 @@ def explore(
         check()
         return time.monotonic() < deadline
 
-    def run_tool(name, args, search_left):
+    def run_tool(name, args, search_left, allowed=None):
         if name != "search_pages":
+            if name == "review_outline":
+                return (
+                    *document.dispatch(name, args, allowed=allowed),
+                    search_left,
+                )
             return (*document.dispatch(name, args), search_left)
         first, last, pages = document.search_span(args)
         if pages > search_left:
@@ -1177,7 +1223,11 @@ def explore(
             if allowed_last < last:
                 message += f", then {allowed_last + 1}-{last}"
             raise ToolBudgetError(message + ".")
-        data, image = document.dispatch(name, args, progress=tool_progress)
+        data, image = document.dispatch(
+            name,
+            {**args, "first": first, "last": last},
+            progress=tool_progress,
+        )
         return data, image, max(0, search_left - data.get("scanned_pages", pages))
 
     force_finish = False
@@ -1355,6 +1405,7 @@ def explore(
                 - FINALIZATION_RESERVE_TOKENS
                 - TOOL_MESSAGE_OVERHEAD_TOKENS * len(calls),
             )
+            allowed_evidence = set(document.observations)
             search_left = MAX_SEARCH_PAGES_PER_TURN
             for index, call in enumerate(calls):
                 check()
@@ -1365,7 +1416,7 @@ def explore(
                     if not isinstance(args, dict):
                         raise ValueError("Tool arguments must be an object.")
                     data, image, search_left = run_tool(
-                        call["name"], args, search_left
+                        call["name"], args, search_left, allowed_evidence
                     )
                 except ToolBudgetError as error:
                     data, image = {"error": str(error)}, None
@@ -1518,6 +1569,7 @@ def explore(
                 else:
                     result = value
             break
+        allowed_evidence = set(document.observations)
         outcomes = {}
         read_calls = []
         review_calls = []
@@ -1579,7 +1631,9 @@ def explore(
                 args = json.loads(call["function"]["arguments"])
                 if not isinstance(args, dict):
                     raise ValueError("Tool arguments must be an object.")
-                data, image = document.dispatch("review_outline", args)
+                data, image = document.dispatch(
+                    "review_outline", args, allowed=allowed_evidence
+                )
             except (TypeError, ValueError, KeyError):
                 data, image = (
                     {"error": "Invalid tool request. Provide a valid review_outline plan."},

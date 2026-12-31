@@ -1674,12 +1674,93 @@ def test_bounded_observations_match_the_sent_ocr_and_image_state():
     document.sync_bound_result(full, bounded, False)
     observation = document.observations["E1"]
     assert observation.image is None
-    assert len(observation.lines) == len(bounded["pages"][0]["ocr"])
+    assert len(observation.lines) == len(full["pages"][0]["ocr"])
     shown = [
-        [round(line.x, 2), round(line.y, 2), navigation.excerpt(line.text)]
+        [round(line.x, 2), round(line.y, 2), line.text]
         for line in observation.lines
+        if isinstance(line.text, str)
     ]
     assert shown == bounded["pages"][0]["ocr"]
+    assert any(line.text is None for line in observation.lines)
+
+
+def test_evidence_ids_are_monotonic_after_removed_observations():
+    from folderocr import bookmark_agent
+
+    records = [page("Page One"), page("Page Two"), page("Page Three")]
+    features = [{} for _ in records]
+    document = bookmark_agent.Document(
+        records, features, [], navigation.scan(records, features), None, None
+    )
+    first = document.dispatch("inspect_pages", {"pages": [1], "images": False})[0]
+    second = document.dispatch("inspect_pages", {"pages": [2], "images": False})[0]
+    assert first["pages"][0]["evidence"] == "E1"
+    assert second["pages"][0]["evidence"] == "E2"
+    document.sync_bound_result(
+        first, {"error": "omitted", "truncated": True}, False
+    )
+    assert "E1" not in document.observations
+    third = document.dispatch("inspect_pages", {"pages": [3], "images": False})[0]
+    assert third["pages"][0]["evidence"] == "E3"
+    assert document.observations["E2"].page == 2
+    assert document.observations["E3"].page == 3
+
+
+def test_bounded_hidden_lines_keep_geometry_and_redacted_text_only():
+    from folderocr import bookmark_agent
+
+    def record(*rows):
+        return {
+            "size_pt": [300, 400],
+            "lines": [
+                {
+                    "text": text,
+                    "quad": [[30, y], [270, y], [270, y + 7], [30, y + 7]],
+                }
+                for text, y in rows
+            ],
+        }
+
+    first = record(("ALPHA", 20), ("MIDDLE", 32), ("BETA", 44))
+    document = bookmark_agent.Document(
+        [first], [{}], [], navigation.scan([first], [{}]), None, None
+    )
+    full = document.dispatch("inspect_pages", {"pages": [1], "images": False})[0]
+    detail = full["pages"][0]
+    bounded = {
+        "pages": [
+            {
+                "page": 1,
+                "evidence": "E1",
+                "headings": detail["headings"],
+                "ocr": [detail["ocr"][0], detail["ocr"][2]],
+            }
+        ],
+        "images": False,
+    }
+    document.sync_bound_result(full, bounded, False)
+    observation = document.observations["E1"]
+    assert [line.text for line in observation.lines] == ["ALPHA", None, "BETA"]
+    assert not bookmark_agent.matches_observation(
+        "ALPHA BETA", observation.lines
+    )
+
+    secret = "sk-abcdefghijklmnop"
+    redacted = record((secret, 20))
+    redacted_doc = bookmark_agent.Document(
+        [redacted], [{}], [], navigation.scan([redacted], [{}]), None, None
+    )
+    redacted_full = redacted_doc.dispatch(
+        "inspect_pages", {"pages": [1], "images": False}
+    )[0]
+    assert redacted_full["pages"][0]["ocr"][0][2] == "[redacted]"
+    assert redacted_doc.observations["E1"].lines[0].text == "[redacted]"
+    assert not bookmark_agent.matches_observation(
+        secret, redacted_doc.observations["E1"].lines
+    )
+    assert bookmark_agent.matches_observation(
+        "[redacted]", redacted_doc.observations["E1"].lines
+    )
 
 
 def test_chat_history_is_append_only_with_bounded_outputs_and_images(
@@ -2382,6 +2463,243 @@ def test_sparse_outline_rejects_weak_or_wrong_role_combinations():
         )[0]
         == []
     )
+
+
+def test_search_pages_omitted_bounds_default_to_document_range(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Brake") for _ in range(3)]
+    features = [{} for _ in records]
+    scanned = navigation.scan(records, features)
+    snapshots = []
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "search-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_pages",
+                                        "arguments": json.dumps({"query": "Brake"}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "omitted-search-bounds"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    tools = [
+        json.loads(message["content"])
+        for message in snapshots[1]
+        if message.get("role") == "tool"
+    ]
+    result = tools[0]
+    assert "error" not in result
+    assert result["first"] == 1 and result["last"] == 3
+    assert result["scanned_range"] == [1, 3]
+    assert result["scanned_pages"] == 3
+    assert result["matches"] == 3
+    assert result["returned"] == 3
+    assert result["truncated"] is False
+
+
+def test_same_turn_review_cannot_use_undelivered_evidence(
+    paths, db, monkeypatch
+):
+    from folderocr import bookmark_agent
+
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+                images=False,
+            )
+        ),
+    )
+    records = [page("Manual Cover"), page("Heading")]
+    features = [{"kind": "cover"}, {}]
+    scanned = navigation.scan(records, features)
+    plan = {
+        "decision": "generate",
+        "bookmarks": [
+            proposal("cover", "Manual Cover", 1, ["E1"], role="cover"),
+            proposal("one", "Heading", 2, ["E2"]),
+        ],
+        "unresolved": [],
+        "reparent": [],
+    }
+    snapshots = []
+
+    def mock_request(saved, route, payload):
+        snapshots.append(json.loads(json.dumps(payload["messages"])))
+        if len(snapshots) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "inspect-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_pages",
+                                        "arguments": json.dumps(
+                                            {"pages": [1, 2], "images": False}
+                                        ),
+                                    },
+                                },
+                                {
+                                    "id": "review-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "review_outline",
+                                        "arguments": json.dumps(plan),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        if len(snapshots) == 2:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "review-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "review_outline",
+                                        "arguments": json.dumps(plan),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "decision": "skip",
+                                "bookmarks": [],
+                                "unresolved": [],
+                                "reparent": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+
+    monkeypatch.setattr(assistant, "request", mock_request)
+    result = bookmark_agent.explore(
+        assistant.load(paths),
+        db,
+        {"id": "same-turn-review"},
+        records,
+        features,
+        [],
+        scanned,
+        lambda: None,
+        None,
+        None,
+    )
+    second_turn_tools = [
+        json.loads(message["content"])
+        for message in snapshots[1]
+        if message.get("role") == "tool"
+    ]
+    same_turn_review = second_turn_tools[1]
+    assert same_turn_review["new_links"] == []
+    assert same_turn_review["issues"] == [
+        [1, "Manual Cover", 1],
+        [1, "Heading", 2],
+    ]
+    third_turn_tools = [
+        json.loads(message["content"])
+        for message in snapshots[2]
+        if message.get("role") == "tool"
+    ]
+    next_turn_review = third_turn_tools[-1]
+    assert next_turn_review["new_links"] == [
+        [1, "Manual Cover", 1],
+        [1, "Heading", 2],
+    ]
+    assert next_turn_review["issues"] == []
+    assert result["outline"] == [
+        [1, "Manual Cover", 1],
+        [1, "Heading", 2],
+    ]
 
 
 def test_sparse_outline_preserves_needs_review_warnings():
