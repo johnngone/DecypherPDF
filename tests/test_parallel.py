@@ -105,6 +105,99 @@ def test_pool_cleanup_uses_public_kill_fallback_and_guards_shutdown(monkeypatch)
     assert pools[0].shutdown_waits == [True]
 
 
+def test_pool_cleanup_exception_does_not_mask_original_error(monkeypatch):
+    from folderocr import parallel as parallel_module
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            self.shutdown_waits = []
+
+        def submit(self, *args):
+            raise RuntimeError("original worker error")
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_waits.append(wait)
+
+    pools = []
+
+    def factory(*args, **kwargs):
+        pool = Pool()
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", factory)
+    monkeypatch.setattr(
+        parallel_module,
+        "_stop_pool_workers",
+        lambda pool: (_ for _ in ()).throw(OSError("cleanup failed")),
+    )
+    with pytest.raises(RuntimeError, match="original worker error"):
+        list(bounded_map(slow_task, [1, 2], workers=2))
+    assert pools[0].shutdown_waits == [False]
+
+
+@pytest.mark.parametrize("fallback_available", [True, False])
+def test_pool_cleanup_partial_kill_tracks_every_worker(
+    monkeypatch, fallback_available
+):
+    import psutil
+    from types import SimpleNamespace
+
+    from folderocr import parallel as parallel_module
+
+    killed = []
+
+    class Parent:
+        def children(self, recursive=True):
+            return []
+
+        def kill(self):
+            killed.append(True)
+
+    def process_for(pid):
+        if pid == 1:
+            return Parent()
+        raise psutil.AccessDenied(pid=pid)
+
+    monkeypatch.setattr(psutil, "Process", process_for)
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            self._processes = {
+                1: SimpleNamespace(pid=1),
+                2: SimpleNamespace(pid=2),
+            }
+            self.shutdown_waits = []
+            self.kill_called = False
+            if fallback_available:
+                self.kill_workers = self._kill
+            else:
+                self.kill_workers = None
+
+        def _kill(self):
+            self.kill_called = True
+
+        def submit(self, *args):
+            raise ValueError("original failure")
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_waits.append(wait)
+
+    pools = []
+
+    def factory(*args, **kwargs):
+        pool = Pool()
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", factory)
+    with pytest.raises(ValueError, match="original failure"):
+        list(bounded_map(slow_task, [1, 2], workers=2))
+    assert killed == [True]
+    assert pools[0].shutdown_waits == ([True] if fallback_available else [False])
+    assert pools[0].kill_called is fallback_available
+
+
 @pytest.mark.parametrize("codec", ["auto", "jpeg2000"])
 def test_parallel_pages_order_compression(paths, db, codec):
     settings = db.settings()

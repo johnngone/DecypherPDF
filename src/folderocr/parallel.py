@@ -25,47 +25,63 @@ def _pool_processes(pool):
 
 
 def _stop_pool_workers(pool):
-    stopped = False
+    all_stopped = False
     workers = _pool_processes(pool)
     if workers:
+        all_stopped = True
         try:
             import psutil
         except Exception:
             psutil = None
         for process in workers:
-            pid = getattr(process, "pid", None)
-            if not pid:
-                continue
-            if psutil is not None:
-                try:
-                    parent = psutil.Process(pid)
-                    for child in parent.children(recursive=True):
-                        try:
-                            child.kill()
-                        except psutil.Error:
-                            pass
+            try:
+                pid = getattr(process, "pid", None)
+                if not pid:
+                    all_stopped = False
+                    continue
+                if psutil is not None:
+                    try:
+                        parent = psutil.Process(pid)
+                    except psutil.NoSuchProcess:
+                        continue
+                    except Exception:
+                        all_stopped = False
+                        continue
+                    try:
+                        for child in parent.children(recursive=True):
+                            try:
+                                child.kill()
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
                     try:
                         parent.kill()
-                        stopped = True
-                    except psutil.Error:
+                    except psutil.NoSuchProcess:
                         pass
-                except psutil.Error:
-                    continue
-            else:
-                try:
-                    process.kill()
-                    stopped = True
-                except Exception:
-                    pass
-    if not stopped:
-        kill = getattr(pool, "kill_workers", None)
+                    except Exception:
+                        all_stopped = False
+                elif not hasattr(process, "kill"):
+                    all_stopped = False
+                else:
+                    try:
+                        process.kill()
+                    except Exception:
+                        all_stopped = False
+            except Exception:
+                all_stopped = False
+    if not all_stopped:
+        try:
+            kill = getattr(pool, "kill_workers", None)
+        except Exception:
+            kill = None
         if callable(kill):
             try:
                 kill()
-                stopped = True
+                all_stopped = True
             except Exception:
                 pass
-    return stopped
+    return all_stopped
 
 
 def bounded_map(
@@ -108,7 +124,10 @@ def bounded_map(
         # Cleanup must never mask the original failure. Include CUDA bridge
         # descendants when worker identifiers are available.
         failed = True
-        stopped = _stop_pool_workers(pool)
+        try:
+            stopped = _stop_pool_workers(pool)
+        except BaseException:
+            stopped = False
         if isinstance(error, BrokenProcessPool) and oom_kills() > initial_ooms:
             from .resources import ResourcePressure
 
