@@ -1,6 +1,7 @@
 """Resolve printed contents entries against physical PDF destinations."""
 
 import json
+import logging
 import re
 import time
 from collections import Counter
@@ -8,6 +9,31 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 
 from .smart import contents_column, heading_key, split_contents_refs
+
+logger = logging.getLogger(__name__)
+OUTLINE_COMPLETE = "complete"
+OUTLINE_INCOMPLETE = "incomplete"
+OUTLINE_CHECK_FAILED = "check_failed"
+
+
+class OutlineCheckFailed(Exception):
+    pass
+
+
+def _outline_check(name, callback):
+    try:
+        return callback()
+    except OutlineCheckFailed:
+        raise
+    except Exception as error:
+        detail = " ".join(str(error).split())[:200]
+        logger.warning(
+            "Bookmark completeness check failed at %s: %s: %s",
+            name,
+            type(error).__name__,
+            detail,
+        )
+        raise OutlineCheckFailed(name) from error
 
 
 LABEL = re.compile(
@@ -996,17 +1022,25 @@ def _unexplained_starts(records, features, local, evidence):
             for _, name, p in local
         )
 
-    try:
-        independent = list(heading_outline(records, features))
-        if plan := drawing_plan(records, features):
-            independent.extend(drawing_outline(plan))
-    except Exception:
-        return True
+    independent = list(
+        _outline_check(
+            "heading outline", lambda: heading_outline(records, features)
+        )
+    )
+    plan = _outline_check(
+        "drawing plan", lambda: drawing_plan(records, features)
+    )
+    if plan:
+        independent.extend(
+            _outline_check("drawing outline", lambda: drawing_outline(plan))
+        )
     if any(not covered(page, title) for _, title, page in independent):
         return True
     ref_titles = {title_key(title) for _, title, _, _ in refs}
     destinations = {page for _, _, page in local}
-    cards, _ = build_pool(records, features, local, evidence, [])
+    cards, _ = _outline_check(
+        "evidence pool", lambda: build_pool(records, features, local, evidence, [])
+    )
     candidates = {}
     for card in cards:
         page = card["page"]
@@ -1048,58 +1082,105 @@ def _unexplained_starts(records, features, local, evidence):
     return False
 
 
+def _indexed_outline_complete(records, features, local):
+    from .indexed_navigation import analyze
+
+    plan = _outline_check("indexed analysis", lambda: analyze(records, features))
+    if not plan or not plan.rows:
+        return False
+    selected = _outline_check("indexed selection", lambda: plan.local())
+    outline = _outline_check("indexed outline", lambda: plan.outline(selected))
+    if outline != local or len(selected) != len(plan.rows):
+        return False
+    for index, row in enumerate(plan.rows):
+        page = selected.get(index)
+        if page is None:
+            return False
+        target = next(
+            (
+                option
+                for option in plan.choices[index]
+                if option.page == page and option.verified
+            ),
+            None,
+        )
+        if target is None or target.page <= row.source:
+            return False
+        if target.identifier != row.key and not any(
+            title_match(row.title, line.get("text", ""), True)
+            or title_match(line.get("text", ""), row.title, True)
+            for line in records[page - 1].get("lines", ())
+        ):
+            return False
+        if not any(
+            found_page == page
+            and (
+                row.key in found_title
+                or title_match(row.title, found_title, True)
+                or title_match(found_title, row.title, True)
+            )
+            for _, found_title, found_page in local
+        ):
+            return False
+    return True
+
+
+def _drawing_outline_complete(records, features, local):
+    from .bookmark_drawings import drawing_outline, drawing_plan
+
+    plan = _outline_check(
+        "drawing plan", lambda: drawing_plan(records, features)
+    )
+    if not plan or not plan[1]:
+        return False
+    anchors, rows = plan
+    if not all(reliable for _, _, reliable, _ in rows):
+        return False
+    outline = _outline_check("drawing outline", lambda: drawing_outline(plan))
+    return outline == local and len(outline) == len(anchors) + len(rows)
+
+
+def _printed_outline_complete(records, features, local):
+    from .bookmark_structure import printed_structure
+
+    printed = _outline_check(
+        "printed structure", lambda: printed_structure(records, features)
+    )
+    return bool(printed and printed == local)
+
+
+def local_outline_status(records, features, local, evidence):
+    """Return complete, incomplete, or check_failed for the local outline."""
+    if not local:
+        return OUTLINE_INCOMPLETE
+    try:
+        complete = (
+            _indexed_outline_complete(records, features, local)
+            or _drawing_outline_complete(records, features, local)
+            or _printed_outline_complete(records, features, local)
+        )
+        if not complete:
+            return OUTLINE_INCOMPLETE
+        return (
+            OUTLINE_COMPLETE
+            if not _unexplained_starts(records, features, local, evidence)
+            else OUTLINE_INCOMPLETE
+        )
+    except OutlineCheckFailed:
+        return OUTLINE_CHECK_FAILED
+    except Exception as error:
+        detail = " ".join(str(error).split())[:200]
+        logger.warning(
+            "Bookmark completeness check failed: %s: %s",
+            type(error).__name__,
+            detail,
+        )
+        return OUTLINE_CHECK_FAILED
+
+
 def local_outline_complete(records, features, local, evidence):
     """Strict gate for skipping model review of an already verified outline."""
-    if not local:
-        return False
-    try:
-        from .bookmark_structure import printed_structure
-        from .indexed_navigation import analyze
-
-        plan = analyze(records, features)
-        if plan and plan.rows:
-            selected = plan.local()
-            if len(selected) != len(plan.rows):
-                return False
-            for index, row in enumerate(plan.rows):
-                page = selected.get(index)
-                if page is None:
-                    return False
-                target = next(
-                    (
-                        option
-                        for option in plan.choices[index]
-                        if option.page == page and option.verified
-                    ),
-                    None,
-                )
-                if target is None or target.page <= row.source:
-                    return False
-                if target.identifier != row.key and not any(
-                    title_match(row.title, line.get("text", ""), True)
-                    or title_match(line.get("text", ""), row.title, True)
-                    for line in records[page - 1].get("lines", ())
-                ):
-                    return False
-                if not any(
-                    found_page == page
-                    and (
-                        row.key in found_title
-                        or title_match(row.title, found_title, True)
-                        or title_match(found_title, row.title, True)
-                    )
-                    for _, found_title, found_page in local
-                ):
-                    return False
-            if plan.outline(selected) != local:
-                return False
-            return not _unexplained_starts(records, features, local, evidence)
-        printed = printed_structure(records, features)
-        if printed and printed == local:
-            return not _unexplained_starts(records, features, local, evidence)
-    except Exception:
-        return False
-    return False
+    return local_outline_status(records, features, local, evidence) == OUTLINE_COMPLETE
 
 
 def assist(paths, db, job, records, features, local, check=lambda: None, image_for=None, overview_for=None,

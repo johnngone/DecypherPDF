@@ -1350,6 +1350,133 @@ def test_local_complete_gate_requires_supported_resolved_hierarchy(monkeypatch):
     assert not navigation.local_outline_complete(records, features, local, scanned)
 
 
+def test_completeness_gate_uses_drawing_plan_even_with_partial_indexed_candidate(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from folderocr import bookmark_drawings, indexed_navigation
+    from folderocr.indexed_navigation import Entry, IndexedOutline
+
+    records = [page("Cover"), page("One"), page("Two")]
+    features = [{"kind": "cover"}, {}, {}]
+    local = [[1, "Cover", 1], [1, "1. One", 2], [1, "2. Two", 3]]
+    scanned = navigation.scan(records, features)
+    monkeypatch.setattr(
+        indexed_navigation,
+        "analyze",
+        lambda *_: IndexedOutline(
+            [Entry(1, "1", "Partial", ("R1", 2), "")], [], [[]]
+        ),
+    )
+    rows = [
+        (SimpleNamespace(number=1, title="One"), 2, True, [2]),
+        (SimpleNamespace(number=2, title="Two"), 3, True, [3]),
+    ]
+    plan = ([[1, "Cover", 1]], rows)
+    monkeypatch.setattr(bookmark_drawings, "drawing_plan", lambda *_: plan)
+    monkeypatch.setattr(navigation, "_unexplained_starts", lambda *_: False)
+    assert navigation.local_outline_status(records, features, local, scanned) == (
+        navigation.OUTLINE_COMPLETE
+    )
+
+
+def test_drawing_completeness_rejects_dropped_or_unreliable_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    from folderocr import bookmark_drawings
+
+    records = [page("Cover"), page("One"), page("Two")]
+    features = [{"kind": "cover"}, {}, {}]
+    scanned = navigation.scan(records, features)
+    monkeypatch.setattr(navigation, "_unexplained_starts", lambda *_: False)
+    rows = [
+        (SimpleNamespace(number=1, title="One"), 2, True, [2]),
+        (SimpleNamespace(number=2, title="Two"), 2, True, [2]),
+    ]
+    plan = ([[1, "Cover", 1]], rows)
+    local = bookmark_drawings.drawing_outline(plan)
+    assert all(reliable for _, _, reliable, _ in rows)
+    monkeypatch.setattr(bookmark_drawings, "drawing_plan", lambda *_: plan)
+    assert navigation.local_outline_status(records, features, local, scanned) == (
+        navigation.OUTLINE_INCOMPLETE
+    )
+
+    rows = [
+        (SimpleNamespace(number=1, title="One"), 2, True, [2]),
+        (SimpleNamespace(number=2, title="Two"), 3, False, [3]),
+    ]
+    plan = ([[1, "Cover", 1]], rows)
+    local = bookmark_drawings.drawing_outline(plan)
+    monkeypatch.setattr(bookmark_drawings, "drawing_plan", lambda *_: plan)
+    assert navigation.local_outline_status(records, features, local, scanned) == (
+        navigation.OUTLINE_INCOMPLETE
+    )
+
+
+def test_check_failure_propagates_from_unexplained_starts_and_assist(
+    monkeypatch, caplog
+):
+    import logging
+
+    from folderocr import bookmark_agent, bookmark_structure
+
+    records = [page("Only Page")]
+    features = [{"kind": "text"}]
+    local = [[1, "Only Page", 1]]
+    scanned = navigation.scan(records, features)
+    monkeypatch.setattr(navigation, "_indexed_outline_complete", lambda *_: True)
+    monkeypatch.setattr(navigation, "_drawing_outline_complete", lambda *_: False)
+    monkeypatch.setattr(navigation, "_printed_outline_complete", lambda *_: False)
+    monkeypatch.setattr(
+        bookmark_structure,
+        "heading_outline",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("parser boom")),
+    )
+    with caplog.at_level(logging.WARNING, logger="folderocr.navigation"):
+        assert navigation.local_outline_status(
+            records, features, local, scanned
+        ) == navigation.OUTLINE_CHECK_FAILED
+    assert not navigation.local_outline_complete(records, features, local, scanned)
+    assert "Bookmark completeness check failed at heading outline" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "parser boom" in caplog.text
+
+    def configured(_):
+        return {
+            "config": {
+                "mode": "local",
+                "automatic": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+            }
+        }
+
+    monkeypatch.setattr(assistant, "load", configured)
+    sentinel = {"status": "checked"}
+    calls = []
+    monkeypatch.setattr(
+        bookmark_agent,
+        "explore",
+        lambda *args: calls.append(args) or sentinel,
+    )
+    assert navigation.assist(None, None, {}, records, features, local) is sentinel
+    assert len(calls) == 1 and calls[0][5] == local
+
+    calls.clear()
+    monkeypatch.setattr(
+        assistant,
+        "load",
+        lambda _: {"config": {"mode": "offline", "automatic": True}},
+    )
+    monkeypatch.setattr(
+        bookmark_agent,
+        "explore",
+        lambda *args: pytest.fail("Offline mode must not call the model"),
+    )
+    assert navigation.assist(None, None, {}, records, features, local) is None
+
+
 def test_assist_skips_agent_only_when_local_outline_is_complete(monkeypatch):
     from folderocr import bookmark_agent
 
