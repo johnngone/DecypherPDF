@@ -1,9 +1,7 @@
 """Evidence and prompt packing for automatic bookmark discovery."""
 
-import json
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .bookmark_visual import numbered_openers, page_cues
@@ -18,27 +16,12 @@ PIECE = re.compile(
 PIECE_START = re.compile(r"^\s*PIECE\s+LIST\b", re.I)
 SHEET = re.compile(r"(?i)^(?:SHEET|SHEOT)\s*(?:NO\.?\s*)?#?\s*(\d{1,2})\s*$")
 SHEET_MARK = re.compile(r"(?i)^(?:SHEET|SHEOT)\s*(?:NO\.?)?\s*$")
-SHEET_SUFFIX = re.compile(
-    r"\s*\bSHEET\s*(?:NO\.?|N[º°o])?\s*#?\s*\d+(?:\s*[-–]\s*\d+)?\b.*$",
-    re.I,
-)
-FIELD_SUFFIX = re.compile(
-    r"\s+W\.?\s*E\.?\s*&?\s*M\.?\s*C\.?\s*O\.?\s*(?:CO\.?\s*)?TYPE\b.*$",
-    re.I,
-)
-SHEET_REF = re.compile(
-    r"(?i)\bSHEET\s*(?:NO\.?|N[º°o])?\s*#?\s*(\d{1,4})(?:\s*[-–]\s*(\d{1,2}))?"
-)
 TITLE_STOP = {
     "and", "the", "of", "for", "to", "in", "a", "an", "no", "on", "with", "by", "or",
 }
 DRAWING = re.compile(r"^[A-Z]{1,3}\s*[- ]\s*\d{4,8}$", re.I)
 CAPTION = re.compile(r"^(?:fig(?:ure)?\.?\s+(?:[A-Z]|\d+[A-Z]?)\b|see\b)", re.I)
 FIGURE_CAPTION = re.compile(r"^(?:FIGURE|FIG\.?)\s+\d+[A-Z]?\.?\s+(.{8,120})$", re.I)
-METADATA = re.compile(
-    r"(?i)^(?:DATE|DRAWN\s+BY|CH[KD]{1,2}\.?\s+BY|CHECKED\s+BY|REVISED\s+BY|"
-    r"APPROVED\s+BY|SCALE|W\.?\s*E\.?\s*&?\s*M\.?\s*CO\.?\s*TYPE)\b"
-)
 SERIES_EXCLUDE = re.compile(
     r"(?i)\b(?:PIECE\s+LIST|P\.?\s*L\.?|SHEET|WESTINGHOUSE|COMPANY|DIVISION|"
     r"COUPLER|SUCCESSOR|THE\s+BUSINESS|TRACTION\s+BRAKE)\b"
@@ -47,21 +30,6 @@ CHAPTER = re.compile(
     r"(?i)^(?:chapter|section|part)\s+(?:\d+[a-z]?|[ivxlcdm]+|one|two|three|four|five|"
     r"six|seven|eight|nine|ten)\b"
 )
-CHOOSER = (
-    "Candidate cards are ordered best-first per page. Select supported bookmark "
-    "IDs and parent IDs from the supplied cards. Return JSON only."
-)
-SOURCE_RANK = {
-    "local anchor": 6,
-    "group rule": 5,
-    "title-block crop": 5,
-    "layout rule": 4,
-    "blind crop read": 4,
-    "TOC row": 4,
-    "OCR cue": 2,
-}
-
-
 def clean_text(text):
     return re.sub(r"\s+", " ", text).strip(" .;,")
 
@@ -69,123 +37,6 @@ def clean_text(text):
 def title_key(title):
     """A deduplication key that ignores printed list numbering."""
     return heading_key(re.sub(r"^\d{1,3}\.\s+", "", title))
-
-
-def read_lines(text):
-    """Split a crop read into cleaned title lines, dropping title-block boilerplate."""
-    lines = []
-    for raw in str(text).replace("\r", "\n").split("\n"):
-        value = clean_text(raw.replace("�", " "))
-        if not value:
-            continue
-        if SHEET.fullmatch(value):
-            continue
-        value = clean_text(FIELD_SUFFIX.sub("", value))
-        value = clean_text(SHEET_SUFFIX.sub("", value))
-        if not value or METADATA.match(value) or len(value) > 120:
-            continue
-        if not re.search(r"[A-Za-z]{2,}", value):
-            continue
-        if re.fullmatch(r"(?i)selected\s+detail|pdf\s*\d+.*", value):
-            continue
-        lines.append(value)
-    return lines
-
-
-def read_candidates(text):
-    """Turn one raw multi-line read into matchable title candidates."""
-    lines = read_lines(text)
-    result = []
-
-    def push(value):
-        value = clean_text(value)
-        if (
-            len(value) >= 3
-            and len(re.findall(r"[A-Za-z]{2,}", value)) >= 1
-            and value not in result
-        ):
-            result.append(value)
-
-    for value in lines:
-        push(value)
-    for i, first in enumerate(lines):
-        joined = first
-        push(joined)
-        for other in lines[i + 1:i + 3]:
-            if len(joined) + len(other) > 110:
-                break
-            # Stop a title join at a subtitle that starts with a preposition.
-            if re.match(r"(?i)^(?:for|with)\b", other):
-                break
-            joined = f"{joined} {other}"
-            push(joined)
-    return result
-
-
-def read_sheet_numbers(reads):
-    """Extract plain sheet numbers such as ``Sheet #6`` supplied by a crop read."""
-    sheets = defaultdict(list)
-    for read in reads:
-        for raw in str(read.text).replace("\r", "\n").split("\n"):
-            value = clean_text(raw.replace("�", " "))
-            if match := SHEET.fullmatch(value):
-                number = int(match[1])
-                if number and number not in sheets[read.page]:
-                    sheets[read.page].append(number)
-    return sheets
-
-
-def _title_words(title):
-    folded = str(title).replace("º", "o").replace("°", "o").replace("ª", "a")
-    return Counter(
-        word
-        for word in heading_key(folded).split()
-        if len(word) > 1 and word not in TITLE_STOP
-    )
-
-
-def read_title_block_sheets(reads):
-    """Plain sheet/section numbers printed in a first-sheet title block."""
-    sheets = defaultdict(set)
-    for read in reads:
-        for line in str(read.text).replace("\r", "\n").split("\n"):
-            for match in SHEET_REF.finditer(line):
-                number = int(match[1])
-                part = int(match[2]) if match[2] else None
-                if number > 0 and part in (None, 1):
-                    sheets[read.page].add(number)
-    return sheets
-
-
-def toc_numbered_rows(records, contents):
-    """Rows with a numeric section cell and its adjacent title, without page numbers."""
-    result = []
-    for page in contents:
-        if not 1 <= page <= len(records):
-            continue
-        lines = [
-            line
-            for line in lines_for(records[page - 1])
-            if line.y > 0.09 and line.y < 0.88
-        ]
-        for line in lines:
-            text = line.text.strip()
-            if not re.fullmatch(r"\d{1,3}", text):
-                continue
-            title = next(
-                (
-                    other
-                    for other in lines
-                    if other.x > line.right
-                    and abs(other.y - line.y) <= 0.012
-                    and sum(char.isalpha() for char in other.text) >= 4
-                    and len(other.text) <= 105
-                ),
-                None,
-            )
-            if title is not None:
-                result.append((clean_text(title.text), int(text), page))
-    return result
 
 
 def page_lines(records):
@@ -249,9 +100,8 @@ def _geometry_for(title, rows):
     )
 
 
-def sheet_groups(lines, extra_sheets=None, features=None):
+def sheet_groups(lines, features=None):
     """Group consecutive piece-list sheets and numbered drawing sheets."""
-    extra_sheets = extra_sheets or {}
     blank = {
         n
         for n, feature in enumerate(features or [], 1)
@@ -261,9 +111,6 @@ def sheet_groups(lines, extra_sheets=None, features=None):
     for page, rows in lines.items():
         text = [line.text.strip() for line in rows]
         sheets = [int(match[1]) for item in text if (match := SHEET.fullmatch(item))]
-        for number in extra_sheets.get(page, ()):
-            if number not in sheets:
-                sheets.append(number)
         pieces = [match[1] for item in text if (match := PIECE.search(item))]
         if pieces:
             code = re.sub(r"\s+", "", pieces[0]).replace("=", "-").upper()
@@ -411,7 +258,7 @@ def _front_matter_title(title):
 
 
 def _figure_title(title):
-    words = re.findall(r"[A-Za-z][A-Za-z'’\-]*", title)
+    words = re.findall(r"[A-Za-z][A-Za-z'â€™\-]*", title)
     letters = [char for char in title if char.isalpha()]
     return (
         len(title) >= 20
@@ -506,9 +353,8 @@ def series_drawing_group(lines, features, groups):
     }
 
 
-def group_links(lines, reads=(), features=None):
-    extra = read_sheet_numbers(reads)
-    groups = list(sheet_groups(lines, extra, features))
+def group_links(lines, features=None):
+    groups = list(sheet_groups(lines, features))
     series = visible_series_title(lines)
     for kind, code, sheets in groups:
         start = sheets[0][0]
@@ -542,14 +388,6 @@ def recover_outline(records, features):
     return sorted(outline, key=lambda row: row[2])
 
 
-@dataclass(frozen=True)
-class CropRead:
-    page: int
-    crop_id: str
-    text: str
-    source: str = "blind crop read"
-
-
 def _caption_candidates(rows, existing):
     captions = []
     for line in rows:
@@ -577,7 +415,7 @@ def _ocr_heading_candidates(rows, frequency, existing):
         text = clean_text(line.text)
         if not text or len(text) > 120 or len(text) < 3:
             continue
-        words = re.findall(r"[A-Za-z][A-Za-z'’\-]*", text)
+        words = re.findall(r"[A-Za-z][A-Za-z'â€™\-]*", text)
         if not words or len(words) > 14 or text.endswith((".", ",", ";")):
             continue
         if CAPTION.match(text) or FIGURE_CAPTION.match(text):
@@ -677,7 +515,7 @@ def _add_structural_covers(cards, lines, features, add):
         add(last, "Back Cover", "layout rule", "cover")
 
 
-def build_pool(records, features, local, scanned, reads=()):
+def build_pool(records, features, local, scanned):
     from .navigation import excerpt, title_match
 
     contents, refs, _, folios = scanned
@@ -705,7 +543,7 @@ def build_pool(records, features, local, scanned, reads=()):
     def add(n, title, source, role="section", y=None, evidence=None):
         title = excerpt(title)
         key = (n, title_key(title))
-        if not key[1] or CAPTION.match(title) and source != "title-block crop":
+        if not key[1] or CAPTION.match(title):
             audit.append(
                 dict(page=n, title=title, status="rejected", reason="caption_or_empty")
             )
@@ -762,7 +600,7 @@ def build_pool(records, features, local, scanned, reads=()):
     _add_structural_covers(cards, lines, features, add)
     for item in numbered_openers(lines):
         add(item.page, item.title, "OCR cue", evidence={"numbered_heading": True})
-    for (_, title, n), children, proof in group_links(lines, reads, features):
+    for (_, title, n), children, proof in group_links(lines, features):
         add(n, title, "group rule", "group", evidence=proof)
         parent = nodes.get((n, title_key(excerpt(title))))
         for _, child, page in children:
@@ -792,52 +630,6 @@ def build_pool(records, features, local, scanned, reads=()):
                 and any(title_match(title, line.text, True) for line in lines[n])
             ):
                 add(n, title, "TOC row", evidence={"contents_page": source_page})
-    linked_words = defaultdict(list)
-    sheet_pages = read_title_block_sheets(reads) if reads else {}
-    read_words = defaultdict(list)
-    for read in reads:
-        if read.page in cards and read.text.strip():
-            read_words[read.page].extend(
-                _title_words(title) for title in read_candidates(read.text)
-            )
-    if reads and contents:
-        for title, number, source_page in toc_numbered_rows(records, contents):
-            target = _title_words(title)
-            by_sheet = {
-                n for n, numbers in sheet_pages.items() if number in numbers
-            }
-            by_read = {
-                n
-                for n, wordlists in read_words.items()
-                if any(words == target for words in wordlists)
-            }
-            # A printed sheet number is decisive; otherwise accept a unique
-            # read-title match so a misread sheet digit does not lose the row.
-            targets = by_sheet if by_sheet else by_read if len(by_read) == 1 else set()
-            for n in targets:
-                if n in cards and n != source_page:
-                    add(
-                        n,
-                        title,
-                        "TOC row",
-                        evidence={"contents_page": source_page, "sheet": number},
-                    )
-                    linked_words[n].append(target)
-    for read in reads:
-        if read.page in cards and read.text.strip():
-            for title in read_candidates(read.text):
-                words = _title_words(title)
-                if any(
-                    words and not (words - expected)
-                    for expected in linked_words.get(read.page, ())
-                ):
-                    continue
-                add(
-                    read.page,
-                    title,
-                    read.source,
-                    evidence={"crop_id": read.crop_id},
-                )
     # A page with several clean all-caps headings is usually a schematic or
     # sidebar layout rather than a sequence of automatic section starts.
     for card in cards.values():
@@ -896,184 +688,3 @@ def supports_outline(candidates):
         len({item["page"] for item in candidates}) >= 2
         and len({title_key(item["title"]) for item in candidates}) >= 2
     )
-
-
-def estimated_tokens(text):
-    return (len(text.encode("utf8")) + 2) // 3
-
-
-def _is_drawing_like(rows, feature):
-    if feature.get("kind") == "drawing":
-        return True
-    if any(SHEET.fullmatch(clean_text(line.text)) for line in rows):
-        return True
-    if any(DRAWING.fullmatch(clean_text(line.text)) for line in rows):
-        return True
-    return bool(rows) and not prose_page(rows) and len(rows) <= 80
-
-
-def inspection_targets(records, features, cards, limit=8):
-    """Prioritize unresolved indexed sheets, then sparse non-blank pages.
-
-    The second item is True when the page should be read from its drawing
-    title block instead of the top heading band.
-    """
-    from .bookmark_drawings import drawing_plan
-
-    pending = {}
-    if plan := drawing_plan(records, features):
-        for _, _, reliable, choices in plan[1]:
-            if not reliable:
-                pending.update(dict.fromkeys(choices))
-    sparse = sorted(
-        (
-            card
-            for card in cards
-            if card["kind"] != "blank"
-            and card["page"] in page_lines(records)
-            and len(records[card["page"] - 1].get("lines", ())) > 0
-        ),
-        key=lambda card: (
-            bool(card["candidates"]),
-            len(card["candidates"]),
-            card["page"],
-        ),
-    )
-    pending_pages = list(pending)
-    limit = max(limit, len(pending_pages)) if len(pending_pages) <= 16 else limit
-    pages = dict.fromkeys([*pending_pages, *(card["page"] for card in sparse)])
-    result = []
-    for page in list(pages)[:limit]:
-        rows = lines_for(records[page - 1])
-        feature = features[page - 1] if page <= len(features) else {}
-        title_block = page in pending or _is_drawing_like(rows, feature)
-        result.append((page, title_block))
-    return result
-
-
-def _candidate_rank(node):
-    """Prefer structural entries and complete printed headings over prose labels."""
-    title = node.get("title", "")
-    words = re.findall(r"[A-Za-z][A-Za-z'’\-]*", title)
-    letters = [char for char in title if char.isalpha()]
-    upper = sum(char.isupper() for char in letters) / max(1, len(letters))
-    lower = sum(word.islower() for word in words) / max(1, len(words))
-    source = max(
-        (SOURCE_RANK.get(item, 0) for item in node.get("sources", ())),
-        default=0,
-    )
-    score = 3 * source + (12 if source >= 4 else 0)
-    score += {
-        "group": 20,
-        "cover": 20,
-        "contents": 20,
-        "caption": 6,
-    }.get(node.get("role"), 4)
-    if upper >= 0.85 and words:
-        score += 11
-    elif upper >= 0.6:
-        score += 4
-    elif words and words[0][0].isupper() and lower <= 0.5:
-        score += 2
-    if title and title[0].islower():
-        score -= 10
-    if title.endswith((".", ",", ";", ":", "-")):
-        score -= 7
-    if len(words) > 10:
-        score -= 9
-    if lower > 0.55:
-        score -= 9
-    if title.startswith("("):
-        score -= 5
-    if sum(char.isdigit() for char in title) > 0.3 * max(1, len(title)):
-        score -= 4
-    if upper >= 0.85 and 2 <= len(words) <= 9:
-        score += min(len(title), 60) / 12
-    if len(words) == 1 and not (upper >= 0.85 and len(title) >= 4):
-        if not (title[:1].isupper() and len(title) >= 6):
-            score -= 2
-    if node.get("role") == "caption" and not (upper >= 0.85 and len(words) >= 3):
-        score -= 3
-    if node.get("body_heading"):
-        score += 30
-    if node.get("front_matter"):
-        score += 16
-    y = node.get("y")
-    height = node.get("h")
-    if isinstance(height, (int, float)):
-        if height >= 0.022:
-            score += 10
-        elif height >= 0.018:
-            score += 5
-    if (
-        isinstance(y, (int, float))
-        and y <= 0.2
-        and isinstance(height, (int, float))
-        and height >= 0.018
-        and 1 <= len(words) <= 8
-    ):
-        score += 4
-    return (
-        -score,
-        y if isinstance(y, (int, float)) else 0.5,
-        len(title),
-        node.get("id", ""),
-    )
-
-
-def pack_chooser(cards, limit=4000, calls=32, per_page=None):
-    """Pack ranked candidates nested under page cards within a call budget.
-
-    Returns ``(prompt, flat_entries)`` pairs for compatibility with the
-    evidence report; the prompt itself repeats page metadata only once.
-    """
-    def render(items):
-        return (
-            CHOOSER
-            + "\n"
-            + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-        )
-
-    def flat(items):
-        return [
-            {key: value for key, value in card.items() if key != "candidates"}
-            | {"candidate": candidate}
-            for card in items
-            for candidate in card["candidates"]
-        ]
-
-    messages, batch = [], []
-
-    def flush():
-        nonlocal batch
-        if batch:
-            messages.append((render(batch), flat(batch)))
-            batch = []
-
-    for card in cards:
-        candidates = sorted(card["candidates"], key=_candidate_rank)
-        if per_page is not None:
-            candidates = candidates[:per_page]
-        if not candidates:
-            continue
-        metadata = {key: value for key, value in card.items() if key != "candidates"}
-        page_card = dict(metadata, candidates=candidates)
-        single = render([page_card])
-        if estimated_tokens(single) > limit:
-            for candidate in candidates:
-                card_one = dict(metadata, candidates=[candidate])
-                if batch and estimated_tokens(render([*batch, card_one])) > limit:
-                    flush()
-                if len(messages) >= calls:
-                    return messages
-                if estimated_tokens(render([card_one])) <= limit:
-                    batch.append(card_one)
-            continue
-        if batch and estimated_tokens(render([*batch, page_card])) > limit:
-            flush()
-        if len(messages) >= calls:
-            return messages
-        batch.append(page_card)
-    if len(messages) < calls:
-        flush()
-    return messages

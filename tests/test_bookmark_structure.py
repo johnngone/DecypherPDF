@@ -204,7 +204,7 @@ def test_shared_agent_uses_tools_and_vision_without_contents(paths, db, monkeypa
     assert len(calls) == 2
 
 
-def test_visual_workflow_verifies_printed_chapter_sequence():
+def test_numbered_openers_verify_printed_chapter_sequence():
     from folderocr.indexed_navigation import lines_for
 
     titles = ("Installing the Controller", "Testing the Controller", "Servicing the Controller")

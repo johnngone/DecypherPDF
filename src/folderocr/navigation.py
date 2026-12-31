@@ -555,7 +555,7 @@ def _unexplained_starts(records, features, local, evidence):
     ref_titles = {title_key(title) for _, title, _, _ in refs}
     destinations = {page for _, _, page in local}
     cards, _ = _outline_check(
-        "evidence pool", lambda: build_pool(records, features, local, evidence, [])
+        "evidence pool", lambda: build_pool(records, features, local, evidence)
     )
     candidates = {}
     for card in cards:
