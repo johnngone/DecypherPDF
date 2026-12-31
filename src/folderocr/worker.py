@@ -347,6 +347,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
         Profile.model_validate(job["profile"]),
         Resources.model_validate(job["execution"] or job["resources"]),
     )
+    serial_output = not resources.overlap_compression
     # Apply numerical library limits before importing the PDF/OCR stack.
     for name in (
         "OMP_NUM_THREADS",
@@ -508,15 +509,14 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
 
     stop = threading.Event()
     output_pool = ThreadPoolExecutor(max_workers=2)
-    compression = (
-        None
-        if profile.smart
-        else output_pool.submit(
+    compression = None
+    if not profile.smart and not serial_output:
+        compression = output_pool.submit(
             prepare_output, db, paths, job, profile, work, prepared_output, update, stop
         )
-    )
 
     original_archive = None
+    archive_args = None
     if (
         not job["reprocess"]
         and not job.get("bundle")
@@ -529,8 +529,7 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 raise Cancelled("Archive preparation stopped")
             _cancel(db, job_id)
 
-        original_archive = output_pool.submit(
-            prepare,
+        archive_args = (
             snapshot,
             work / "original.7z",
             job["file_rules"]["originals"]["compression_level"],
@@ -538,6 +537,8 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
             archive_check,
             Path(job["relative"]).name,
         )
+        if not serial_output:
+            original_archive = output_pool.submit(prepare, *archive_args)
 
     def check_work():
         _cancel(db, job_id)
@@ -666,9 +667,18 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 processor.close()
                 processor = None
         else:
-            if not compression.done():
-                update(stage="Waiting for output compression")
-            converted = compression.result()
+            if compression is None:
+                update(stage="Preparing output compression")
+                converted = prepare_output(
+                    db, paths, job, profile, work, prepared_output, update, stop
+                )
+            else:
+                if not compression.done():
+                    update(stage="Waiting for output compression")
+                converted = compression.result()
+        if archive_args is not None and original_archive is None:
+            update(stage="Compressing original archive")
+            original_archive = output_pool.submit(prepare, *archive_args)
         if original_archive is not None:
             original_archive.result()
         doc = fitz.open(converted)

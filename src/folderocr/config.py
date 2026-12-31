@@ -119,6 +119,7 @@ class Resources(StrictModel):
     cpu_threads: int = Field(default=3, ge=1, le=256)
     ocr_workers: int = Field(default=2, ge=1, le=16)
     compression_workers: int = Field(default=4, ge=1, le=16)
+    overlap_compression: bool = True
     concurrency: int = Field(default=1, ge=1, le=16)
     gpu_concurrency: int = Field(default=1, ge=1, le=8)
     gpu_device: int = Field(default=0, ge=0, le=31)

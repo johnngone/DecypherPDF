@@ -123,6 +123,80 @@ def test_auto_scales_cpu_and_manual_limits_are_ceilings(paths, db):
     )
 
 
+def test_planner_serializes_compression_on_one_core(paths, db):
+    job = queued(paths, db)
+    job["actual_device"] = "cpu"
+    learned = {"ram_mb": 0, "gpu_mb": 0}
+    limits = {"cpu_cores": 1, "ram_total_mb": 8192, "ram_available_mb": 7000}
+    selected, reason = plan(job, limits, {}, [], learned)
+    assert not reason and selected
+    execution = selected["execution"]
+    assert execution["cpu_threads"] == 1
+    assert execution["ocr_workers"] == 1
+    assert execution["compression_workers"] == 1
+    assert execution["overlap_compression"] is False
+
+    job["resources"].update(
+        management="manual",
+        cpu_threads=4,
+        ocr_workers=4,
+        compression_workers=4,
+    )
+    selected, reason = plan(job, limits, {}, [], learned)
+    assert not reason and selected
+    execution = selected["execution"]
+    assert execution["ocr_workers"] == execution["compression_workers"] == 1
+    assert execution["overlap_compression"] is False
+
+
+def test_planner_preserves_compression_overlap_with_two_cores(paths, db):
+    job = queued(paths, db)
+    job["actual_device"] = "cpu"
+    learned = {"ram_mb": 0, "gpu_mb": 0}
+    selected, reason = plan(
+        job,
+        {"cpu_cores": 2, "ram_total_mb": 8192, "ram_available_mb": 7000},
+        {},
+        [],
+        learned,
+    )
+    assert not reason and selected
+    execution = selected["execution"]
+    assert execution["overlap_compression"] is True
+    assert (
+        execution["ocr_workers"] * execution["cpu_threads"]
+        + execution["compression_workers"]
+        <= 2
+    )
+
+
+def test_serial_active_job_uses_peak_cpu_demand(paths, db):
+    job = queued(paths, db)
+    job["actual_device"] = "cpu"
+    active = {
+        **job,
+        "actual_device": "cpu",
+        "execution": {
+            **job["resources"],
+            "ocr_workers": 1,
+            "cpu_threads": 1,
+            "compression_workers": 1,
+            "overlap_compression": False,
+        },
+        "reservation": {"ram_mb": 0, "gpu_mb": 0},
+        "ram_current_mb": 0,
+    }
+    selected, reason = plan(
+        job,
+        {"cpu_cores": 2, "ram_total_mb": 8192, "ram_available_mb": 7000},
+        {},
+        [active],
+        {"ram_mb": 0, "gpu_mb": 0},
+    )
+    assert not reason and selected
+    assert selected["execution"]["overlap_compression"] is False
+
+
 def test_observed_peaks_reduce_future_parallelism(paths, db):
     job = queued(paths, db)
     job["actual_device"] = "gpu"

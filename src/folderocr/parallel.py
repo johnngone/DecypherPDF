@@ -10,6 +10,64 @@ from functools import lru_cache
 from pathlib import Path
 
 
+def _pool_processes(pool):
+    try:
+        processes = getattr(pool, "_processes", None)
+        if not isinstance(processes, dict):
+            return []
+        found = []
+        for process in processes.values():
+            if getattr(process, "pid", None):
+                found.append(process)
+        return found
+    except Exception:
+        return []
+
+
+def _stop_pool_workers(pool):
+    stopped = False
+    workers = _pool_processes(pool)
+    if workers:
+        try:
+            import psutil
+        except Exception:
+            psutil = None
+        for process in workers:
+            pid = getattr(process, "pid", None)
+            if not pid:
+                continue
+            if psutil is not None:
+                try:
+                    parent = psutil.Process(pid)
+                    for child in parent.children(recursive=True):
+                        try:
+                            child.kill()
+                        except psutil.Error:
+                            pass
+                    try:
+                        parent.kill()
+                        stopped = True
+                    except psutil.Error:
+                        pass
+                except psutil.Error:
+                    continue
+            else:
+                try:
+                    process.kill()
+                    stopped = True
+                except Exception:
+                    pass
+    if not stopped:
+        kill = getattr(pool, "kill_workers", None)
+        if callable(kill):
+            try:
+                kill()
+                stopped = True
+            except Exception:
+                pass
+    return stopped
+
+
 def bounded_map(
     function, items, workers=1, initializer=None, initargs=(), check=lambda: None
 ):
@@ -31,6 +89,8 @@ def bounded_map(
         initargs=initargs,
     )
     pending, source = set(), iter(items)
+    failed = False
+    stopped = False
     try:
         while True:
             check()
@@ -45,18 +105,10 @@ def bounded_map(
             for future in done:
                 yield future.result()
     except BaseException as error:
-        # Python 3.12 has no public terminate_workers(). Include CUDA bridge
-        # descendants; a cancelled job must not leave inference behind.
-        import psutil
-
-        for process in pool._processes.values():
-            try:
-                parent = psutil.Process(process.pid)
-                for child in parent.children(recursive=True):
-                    child.kill()
-                parent.kill()
-            except psutil.Error:
-                pass
+        # Cleanup must never mask the original failure. Include CUDA bridge
+        # descendants when worker identifiers are available.
+        failed = True
+        stopped = _stop_pool_workers(pool)
         if isinstance(error, BrokenProcessPool) and oom_kills() > initial_ooms:
             from .resources import ResourcePressure
 
@@ -66,7 +118,11 @@ def bounded_map(
             ) from error
         raise
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        try:
+            pool.shutdown(wait=not failed or stopped, cancel_futures=True)
+        except BaseException:
+            if not failed:
+                raise
 
 
 @lru_cache(maxsize=8)

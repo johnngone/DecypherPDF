@@ -39,6 +39,72 @@ def test_bounded_processes_return_out_of_order():
     assert len({pid for _, pid in result}) == 2
 
 
+def test_pool_cleanup_preserves_original_error_without_private_workers(monkeypatch):
+    from folderocr import parallel as parallel_module
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            self.shutdown_waits = []
+
+        @property
+        def _processes(self):
+            raise AttributeError("_processes was removed")
+
+        def submit(self, *args):
+            raise RuntimeError("original worker error")
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_waits.append(wait)
+
+    pools = []
+
+    def factory(*args, **kwargs):
+        pool = Pool()
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", factory)
+    with pytest.raises(RuntimeError, match="original worker error"):
+        list(bounded_map(slow_task, [1, 2], workers=2))
+    assert pools[0].shutdown_waits == [False]
+
+
+def test_pool_cleanup_uses_public_kill_fallback_and_guards_shutdown(monkeypatch):
+    from folderocr import parallel as parallel_module
+
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            self.killed = False
+            self.shutdown_waits = []
+
+        @property
+        def _processes(self):
+            raise AttributeError("_processes was removed")
+
+        def submit(self, *args):
+            raise ValueError("keep this error")
+
+        def kill_workers(self):
+            self.killed = True
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_waits.append(wait)
+            raise RuntimeError("shutdown failed")
+
+    pools = []
+
+    def factory(*args, **kwargs):
+        pool = Pool()
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", factory)
+    with pytest.raises(ValueError, match="keep this error"):
+        list(bounded_map(slow_task, [1, 2], workers=2))
+    assert pools[0].killed is True
+    assert pools[0].shutdown_waits == [True]
+
+
 @pytest.mark.parametrize("codec", ["auto", "jpeg2000"])
 def test_parallel_pages_order_compression(paths, db, codec):
     settings = db.settings()
@@ -228,6 +294,62 @@ def test_compression_runs_while_ocr_initializes(paths, db, monkeypatch):
     monkeypatch.setattr(pdf, "optimize_images", compress)
     process_job(job["id"], paths, engine_factory=OverlapEngine)
     assert db.get(job["id"])["state"] == "completed"
+
+
+def test_serial_one_core_job_runs_ocr_compression_archive_in_order(
+    paths, db, monkeypatch
+):
+    import shutil
+
+    import folderocr.archives as archives
+    import folderocr.pdf as pdf
+
+    settings = db.settings()
+    settings.resources.ocr_workers = 1
+    settings.resources.cpu_threads = 1
+    settings.resources.compression_workers = 1
+    settings.files.originals.compress_7z = True
+    db.save_settings(settings)
+    source = make_pdf(paths.input / "serial.pdf", image=True)
+    job = db.enqueue(source, source.name, fingerprint(source))
+    db.update(
+        job["id"],
+        execution={
+            **job["resources"],
+            "ocr_workers": 1,
+            "cpu_threads": 1,
+            "compression_workers": 1,
+            "overlap_compression": False,
+        },
+    )
+    events = []
+
+    def compress(source, target, profile, **kwargs):
+        events.append("compress")
+        shutil.copyfile(source, target)
+
+    def prepare(snapshot, archive, level, expected, check=lambda: None, member_name=None):
+        if archive.exists():
+            return archive
+        events.append("archive")
+        archive.write_bytes(snapshot.read_bytes())
+        return archive
+
+    class OrderedEngine(FakeEngine):
+        def recognize(self, image):
+            events.append("ocr")
+            return super().recognize(image)
+
+    monkeypatch.setattr(pdf, "optimize_images", compress)
+    monkeypatch.setattr(archives, "prepare", prepare)
+    monkeypatch.setattr(archives, "verify", lambda *args, **kwargs: None)
+    process_job(job["id"], paths, engine_factory=OrderedEngine)
+    assert db.get(job["id"])["state"] == "completed"
+    phases = []
+    for event in events:
+        if not phases or phases[-1] != event:
+            phases.append(event)
+    assert phases == ["ocr", "compress", "archive"]
 
 
 def test_late_compression_failure_retains_ocr_checkpoints(paths, db, monkeypatch):

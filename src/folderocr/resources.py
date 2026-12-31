@@ -168,17 +168,21 @@ def page_memory_mb(width, height, dpi):
     return max(64, width * height * (dpi / 72) ** 2 * 24 / MIB)
 
 
+def cpu_demand(execution):
+    ocr = execution["ocr_workers"] * execution["cpu_threads"]
+    compression = execution["compression_workers"]
+    if execution.get("overlap_compression", True):
+        return ocr + compression
+    return max(ocr, compression)
+
+
 def plan(job, limits, gpu, active, learned):
     requested = Resources.model_validate(job["resources"])
     actual = requested.model_dump()
     device = job["actual_device"]
     adjustments = job.get("resource_adjustments", {})
     cores = limits["cpu_cores"]
-    busy = sum(
-        j["execution"]["ocr_workers"] * j["execution"]["cpu_threads"]
-        + j["execution"]["compression_workers"]
-        for j in active
-    )
+    busy = sum(cpu_demand(j["execution"]) for j in active)
     cpu_budget = max(1, cores - busy)
     if active and busy >= cores:
         return None, "Waiting for CPU worker capacity"
@@ -261,6 +265,11 @@ def plan(job, limits, gpu, active, learned):
             actual["ocr_workers"] -= 1
         else:
             return None, "Waiting for RAM headroom"
+    ocr_demand = actual["ocr_workers"] * actual["cpu_threads"]
+    compression_demand = actual["compression_workers"]
+    actual["overlap_compression"] = (
+        ocr_demand + compression_demand <= cpu_budget
+    )
     reservation = {
         "ram_mb": 256
         + actual["ocr_workers"] * worker_ram
