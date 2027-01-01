@@ -2,6 +2,8 @@
 
 import base64
 import json
+import socket
+import threading
 import time
 
 import pytest
@@ -733,6 +735,134 @@ def test_provider_client_cancel_propagates_before_retry(monkeypatch):
         client.chat([{"role": "user", "content": "hello"}], cancel=cancel)
     assert len(calls) == 1
     assert len(cancel_calls) == 2
+
+
+def test_provider_client_shared_attempt_limit_caps_retries(monkeypatch):
+    calls = []
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        calls.append(timeout)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    client = ProviderClient(
+        local_saved(), None, None, timeout=10.0, max_retries=3, attempt_limit=2
+    )
+    result = client.chat([{"role": "user", "content": "hello"}], timeout=5.0)
+    assert result["ok"] is False
+    assert len(calls) == 2
+    assert client.stats.calls == 2
+    # A later stage using the same shared client cannot start another attempt.
+    later = client.chat([{"role": "user", "content": "again"}], timeout=5.0)
+    assert later["ok"] is False
+    assert later["error"] == "call_limit_exhausted"
+    assert len(calls) == 2
+    assert client.stats.calls == 2
+
+
+def test_provider_client_rejects_response_completed_after_deadline(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(bookmark_provider.time, "monotonic", lambda: now[0])
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        now[0] += 6.0
+        return {
+            "role": "assistant",
+            "content": "ok",
+        }, {"input": 1, "output": 2, "cost": 0.0, "estimated": False}
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    client = ProviderClient(
+        local_saved(), None, None, timeout=10.0, max_retries=1, deadline=105.0
+    )
+    result = client.chat([{"role": "user", "content": "hello"}], timeout=5.0)
+    assert result["ok"] is False
+    assert result["error_kind"] == "timeout"
+    assert result["content"] == ""
+    assert client.stats.ok_calls == 0
+    assert client.stats.failed_calls == 1
+    assert client.stats.timeouts == 1
+
+
+def test_request_aborts_slow_trickle_response_after_deadline(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(assistant.time, "monotonic", lambda: now[0])
+
+    class SlowResponse:
+        def __init__(self):
+            self.chunks = iter([b'{"partial":', b" true}"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def settimeout(self, value):
+            self.timeout = value
+
+        def read1(self, size):
+            now[0] += 1.0
+            return next(self.chunks, b"")
+
+    class Opener:
+        def open(self, *args, **kwargs):
+            return SlowResponse()
+
+    monkeypatch.setattr(
+        assistant.urllib.request,
+        "build_opener",
+        lambda *args, **kwargs: Opener(),
+    )
+    saved = local_saved()
+    with pytest.raises(assistant.ProviderError, match="timed out"):
+        assistant.request(saved, "chat/completions", {"hello": "world"}, timeout=1.5)
+
+
+def test_request_aborts_slow_trickle_headers_after_deadline():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.0 200 OK\r\n")
+                for i in range(30):
+                    if stop.is_set():
+                        return
+                    conn.sendall(f"X-Slow-{i}: value\r\n".encode())
+                    time.sleep(0.1)
+                conn.sendall(b"\r\n")
+        except Exception:
+            pass
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    saved = {
+        "config": {
+            "mode": "local",
+            "allow_http": True,
+            "url": f"http://127.0.0.1:{port}/v1",
+            "model": "tiny",
+        }
+    }
+    started = time.monotonic()
+    try:
+        with pytest.raises(assistant.ProviderError, match="timed out"):
+            assistant.request(
+                saved, "chat/completions", {"hello": "world"}, timeout=0.5
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.2
+    finally:
+        stop.set()
+        listener.close()
+        worker.join(timeout=1.0)
 
 
 def test_provider_client_preserves_transient_error_kind_after_retries(monkeypatch):

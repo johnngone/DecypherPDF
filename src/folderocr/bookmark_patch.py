@@ -1343,7 +1343,9 @@ def run_patch_only(
     max_rounds: int = 5,
     timeout: float = 240.0,
     progress=None,
+    provider=None,
     cancel=None,
+    started_at: float | None = None,
 ) -> dict:
     """Run the patch-only bookmark editor in memory and return its result dict.
 
@@ -1354,7 +1356,7 @@ def run_patch_only(
     ``progress`` is a best-effort UI callback; ``cancel`` is a checkpoint
     callback whose exceptions (for example worker cancellation) propagate.
     """
-    started = time.monotonic()
+    started = float(started_at) if started_at is not None else time.monotonic()
     try:
         agent = PatchOnlyAgent(
             seed_outline=seed_outline,
@@ -1369,6 +1371,7 @@ def run_patch_only(
             max_rounds=max_rounds,
             timeout=timeout,
             progress=progress,
+            provider=provider,
             cancel=cancel,
             started_at=started,
         )

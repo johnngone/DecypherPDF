@@ -368,6 +368,7 @@ class ProviderClient:
         *,
         deadline: float | None = None,
         cancel=None,
+        attempt_limit: int | None = None,
     ):
         self.saved = saved
         self.db = db
@@ -377,6 +378,9 @@ class ProviderClient:
         # Absolute monotonic deadline shared by every HTTP attempt/retry.
         self.deadline = float(deadline) if deadline is not None else None
         self.cancel = cancel
+        # Hard cap on HTTP attempts across stages, retries and format
+        # fallbacks. ``stats.calls`` is the single shared attempt counter.
+        self.attempt_limit = None if attempt_limit is None else max(0, int(attempt_limit))
         self.stats = ProviderStats()
 
     def _invoke_chat(self, payload: dict, timeout_s: float):
@@ -443,6 +447,7 @@ class ProviderClient:
         deadlines = [float(x) for x in (self.deadline, deadline) if x is not None]
         deadline_at = min(deadlines) if deadlines else None
         stopped_by_deadline = False
+        stopped_by_limit = False
         image_urls = [_data_url(image) for image in (images or [])]
         chat_messages = [dict(m) for m in (messages or []) if isinstance(m, dict)]
         saved = self.saved if isinstance(self.saved, dict) else {}
@@ -478,6 +483,11 @@ class ProviderClient:
                     stopped_by_deadline = True
                     last_kind = "timeout"
                     break
+            if self.attempt_limit is not None and self.stats.calls >= self.attempt_limit:
+                stopped_by_limit = True
+                last_kind = "permanent"
+                last_err = ValueError("call limit exhausted")
+                break
             attempts += 1
             attempt_started = time.monotonic()
             self.stats.calls += 1
@@ -505,7 +515,18 @@ class ProviderClient:
                 break
             if cancel_fn is not None:
                 cancel_fn()
-            attempt_elapsed = time.monotonic() - attempt_started
+            finished_at = time.monotonic()
+            attempt_elapsed = finished_at - attempt_started
+            if deadline_at is not None and finished_at >= deadline_at:
+                # A slow/trickling response that completed after the absolute
+                # deadline is a timeout, never a successful provider result.
+                self.stats.failed_calls += 1
+                self.stats.seconds += attempt_elapsed
+                self.stats.timeouts += 1
+                last_kind = "timeout"
+                stopped_by_deadline = True
+                last_err = TimeoutError("deadline exhausted")
+                break
             self.stats.ok_calls += 1
             self.stats.seconds += attempt_elapsed
             self.stats.prompt_tokens += _as_int(usage.get("input"))
@@ -516,7 +537,7 @@ class ProviderClient:
                 "content": content,
                 "thinking": thinking,
                 "usage": usage,
-                "elapsed": time.monotonic() - started,
+                "elapsed": finished_at - started,
                 "raw": raw,
                 "error": None,
             }
@@ -525,6 +546,9 @@ class ProviderClient:
             last_kind = "timeout"
             if last_err is None:
                 last_err = TimeoutError("deadline exhausted")
+        elif stopped_by_limit:
+            error = "call_limit_exhausted"
+            last_kind = "permanent"
         else:
             error = _safe_error(last_err, saved)
         return {

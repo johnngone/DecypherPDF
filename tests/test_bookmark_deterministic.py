@@ -221,6 +221,176 @@ def test_structured_refinement_ignores_toc_anchors_and_keeps_wrapped_destination
     ]
 
 
+def test_structured_refinement_requires_matching_section_identifier():
+    pages = [
+        record([line("MANUAL", 200, 100, 100)]),
+        record([line("TABLE OF CONTENTS", 200, 70, 150)]),
+        record([line("PART I - GENERAL", 50, 70, 300)]),
+        record(
+            [
+                line("4.3.1.1.Localisation", 50, 70, 220),
+                line("4.3.1.2.Purpose", 50, 100, 160),
+            ]
+        ),
+        record([line("Filler page", 50, 70, 200)]),
+        record(
+            [
+                line("4.3.10.1.Localisation", 50, 260, 240),
+                line("4.3.10.2.Purpose", 50, 290, 180),
+                line("4.3.10.7.Inhibition flags", 50, 320, 220),
+            ]
+        ),
+        record([line("APPENDIX A", 50, 70, 200)]),
+    ]
+    features = [{"kind": "cover" if i == 0 else "page"} for i in range(len(pages))]
+    views = v2.page_views(pages)
+
+    def row(ident, title, page):
+        return v2.TocRow(2, 0, 0.30, ident, title, ("int", page), 0.1, title)
+
+    rows = [
+        row("", "PART I - GENERAL", 3),
+        row("4.3.1.1", "Localisation", 4),
+        row("4.3.1.2", "Purpose", 4),
+        # Wrong destination: page 4 has the same generic titles but belongs
+        # to section 4.3.1, not 4.3.10.
+        row("4.3.10.1", "Localisation", 4),
+        row("4.3.10.2", "Purpose", 4),
+        # The printed contents list 4.3.9.4, but the body page only carries
+        # 4.3.10.7. It must not be cross-linked to the wrong numbered heading.
+        row("4.3.9.4", "Inhibition flags", 6),
+        row("", "APPENDIX A", 7),
+    ]
+    resolved = [
+        (rows[0], 3),
+        (rows[1], 4),
+        (rows[2], 4),
+        (rows[3], 4),
+        (rows[4], 4),
+        (rows[5], 6),
+        (rows[6], 7),
+    ]
+
+    refined = v2._refine_structured_resolution(
+        rows, resolved, views, pages, features, {2}
+    )
+
+    assert [(r.ident, dest) for r, dest in refined] == [
+        ("", 3),
+        ("4.3.1.1", 4),
+        ("4.3.1.2", 4),
+        ("4.3.10.1", 6),
+        ("4.3.10.2", 6),
+        ("", 7),
+    ]
+
+
+def test_heading_identifier_boundaries_and_separated_wrapped_titles():
+    # Digit-leading titles are not section identifiers.
+    assert v2._split_heading_ident("5G Networks") == (None, "5G Networks")
+    assert v2._split_heading_ident("3D Printing") == (None, "3D Printing")
+    assert v2._split_heading_ident("2019 Annual Report") == (None, "2019 Annual Report")
+    assert v2._split_heading_ident("4.3.10.1.Localisation") == (
+        "4.3.10.1",
+        "Localisation",
+    )
+
+    spaced = [
+        record(
+            [
+                line("4.3.10.1", 60, 250, 70),
+                line("Localisation", 60, 290, 120),
+            ]
+        )
+    ]
+    spaced_views = v2.page_views(spaced)
+    assert (
+        v2._heading_match_on_page(
+            "Localisation",
+            spaced_views,
+            1,
+            ident="4.3.10.1",
+            max_y=0.92,
+            require_ident=True,
+        )
+        is not None
+    )
+
+    digit_title = [
+        record(
+            [
+                line("4.3.10.2", 60, 250, 70),
+                line("5G Networks", 60, 290, 120),
+            ]
+        )
+    ]
+    assert (
+        v2._heading_match_on_page(
+            "5G Networks",
+            v2.page_views(digit_title),
+            1,
+            ident="4.3.10.2",
+            max_y=0.92,
+            require_ident=True,
+        )
+        is not None
+    )
+
+
+def test_structured_refinement_rescans_unnumbered_caption_and_low_heading():
+    pages = [
+        record([line("MANUAL", 200, 100, 100)]),
+        record([line("TABLE OF CONTENTS", 200, 70, 150)]),
+        record([line("PART I - GENERAL", 50, 70, 300)]),
+        # Wrong old destination: a caption, not a numbered heading.
+        record([line("Localisation of faults", 50, 380, 250)]),
+        record([line("Filler page", 50, 70, 200)]),
+        record([line("4.3.10.1.Localisation", 50, 70, 240)]),
+        # A real numbered heading low on a dense page (below y=0.76).
+        record([line("4.3.10.2.Localisation", 50, 630, 240)]),
+        # Number and title split over two lines with a larger OCR gap.
+        record(
+            [
+                line("4.3.10.3", 60, 250, 70),
+                line("Localisation", 60, 290, 120),
+            ]
+        ),
+        record([line("APPENDIX A", 50, 70, 200)]),
+    ]
+    features = [{"kind": "cover" if i == 0 else "page"} for i in range(len(pages))]
+    views = v2.page_views(pages)
+
+    def row(ident, title, page):
+        return v2.TocRow(2, 0, 0.30, ident, title, ("int", page), 0.1, title)
+
+    rows = [
+        row("", "PART I - GENERAL", 3),
+        row("4.3.10.1", "Localisation", 4),
+        row("4.3.10.2", "Localisation", 4),
+        row("4.3.10.3", "Localisation", 5),
+        row("", "APPENDIX A", 9),
+    ]
+    resolved = [
+        (rows[0], 3),
+        (rows[1], 4),
+        (rows[2], 4),
+        (rows[3], 5),
+        (rows[4], 9),
+    ]
+
+    refined = v2._refine_structured_resolution(
+        rows, resolved, views, pages, features, {2}
+    )
+
+    assert [(r.ident, dest) for r, dest in refined] == [
+        ("", 3),
+        ("4.3.10.1", 6),
+        ("4.3.10.2", 7),
+        ("4.3.10.3", 8),
+        ("", 9),
+    ]
+
+
 def test_overhaul_manual_repairs_missing_chapter_and_section_metadata():
     pages = [
         _manual_page(("OVERHAUL PROCESS MANUAL", 150, 100, 250)),

@@ -181,6 +181,79 @@ def test_weak_seed_runs_patch_only_and_preserves_validated_rows(monkeypatch):
     assert rejected["status"] == "checked"
 
 
+def test_model_stages_share_configured_calls_time_and_provider(monkeypatch):
+    paths = object()
+    records = [{"size_pt": [300, 400], "lines": []} for _ in range(3)]
+    lines = [
+        _page("PART I - INTRODUCTION"),
+        _page("Maintenance"),
+        _page("Reassembly"),
+    ]
+    seed = [[1, "PART I - INTRODUCTION", 1], [1, "Missing Heading", 3]]
+    det = {
+        "outline": seed,
+        "method": "structured_toc",
+        "notes": [],
+    }
+    config = _config("local")
+    config["config"]["budget"] = {
+        "base_rounds": 1,
+        "max_rounds": 1,
+        "min_calls": 2,
+        "max_calls": 2,
+        "local": {"seconds_per_round": 5, "max_seconds": 5},
+    }
+    monkeypatch.setattr(assistant, "load", lambda _: config)
+
+    patch_kwargs = {}
+
+    def fake_patch(**kwargs):
+        patch_kwargs.update(kwargs)
+        return {
+            "outline": seed,
+            "stats": {"calls": 0},
+            "stop_reason": "budget_exhausted",
+            "ok": False,
+        }
+
+    hybrid_kwargs = {}
+
+    def fake_hybrid(**kwargs):
+        hybrid_kwargs.update(kwargs)
+        return {
+            "outline": seed,
+            "ok": False,
+            "budget_exhausted": True,
+            "counts": {},
+        }
+
+    monkeypatch.setattr("folderocr.bookmark_patch.run_patch_only", fake_patch)
+    monkeypatch.setattr("folderocr.bookmark_hybrid.run_hybrid", fake_hybrid)
+
+    result = cascade.assist(
+        paths,
+        None,
+        {"id": "shared-budget", "relative": "manual.pdf"},
+        records,
+        [],
+        seed,
+        deterministic=det,
+        document=object(),
+        lines=lines,
+    )
+
+    assert result["outline"] == seed
+    assert patch_kwargs["max_calls"] == 2
+    assert patch_kwargs["max_seconds"] == pytest.approx(5.0)
+    assert hybrid_kwargs["max_calls"] == 2
+    assert hybrid_kwargs["max_seconds"] == pytest.approx(5.0)
+    assert patch_kwargs["provider"] is hybrid_kwargs["provider"]
+    provider = patch_kwargs["provider"]
+    assert provider.attempt_limit == 2
+    assert 0 < provider.deadline - assistant.time.monotonic() <= 5.0
+    assert patch_kwargs["started_at"] == hybrid_kwargs["started_at"]
+
+
 def test_fragmented_seed_runs_hybrid_and_rejects_dropped_seed_rows(monkeypatch):
     paths = object()
     records = [{"size_pt": [300, 400], "lines": []} for _ in range(3)]
@@ -295,6 +368,75 @@ def test_hybrid_candidate_prunes_bad_destination_and_keeps_valid_rows(monkeypatc
     ]
 
 
+def test_pruning_holds_children_when_parent_is_unverified():
+    lines = [
+        _page("Chapter A"),
+        _page("Other Topic"),
+        _page("Child B"),
+        _page("Chapter C"),
+    ]
+    seed = [[1, "Chapter A", 1]]
+    candidate = [
+        [1, "Chapter A", 1],
+        [1, "Chapter B", 2],
+        [2, "Child B", 3],
+        [1, "Chapter C", 4],
+    ]
+
+    pruned, dropped = cascade._prune_unverified_candidate(
+        candidate, seed, lines, 4
+    )
+
+    # Child B validates on its own page, but its unverified parent was pruned.
+    # It must not silently re-parent under Chapter A.
+    assert pruned == [[1, "Chapter A", 1], [1, "Chapter C", 4]]
+    assert dropped == [
+        {"title": "Chapter B", "page": 2, "reason": "unverified_destination"},
+        {
+            "title": "Child B",
+            "page": 3,
+            "reason": "parent_unverified",
+            "held_for_review": True,
+        },
+    ]
+
+
+def test_pruning_holds_children_after_malformed_parent_row():
+    lines = [
+        _page("Chapter A"),
+        _page("Other Topic"),
+        _page("Child C"),
+        _page("Chapter D"),
+    ]
+    seed = [[1, "Chapter A", 1]]
+    candidate = [
+        [1, "Chapter A", 1],
+        [None, "Chapter B", 2],
+        [2, "Child C", 3],
+        [1, "Chapter D", 4],
+    ]
+
+    pruned, dropped = cascade._prune_unverified_candidate(
+        candidate, seed, lines, 4
+    )
+
+    assert pruned == [[1, "Chapter A", 1], [1, "Chapter D", 4]]
+    assert dropped == [
+        {
+            "title": "Chapter B",
+            "page": 2,
+            "reason": "malformed_row",
+            "held_for_review": True,
+        },
+        {
+            "title": "Child C",
+            "page": 3,
+            "reason": "parent_malformed",
+            "held_for_review": True,
+        },
+    ]
+
+
 def test_hybrid_candidate_with_only_bad_additions_is_unchanged(monkeypatch):
     paths = object()
     records = [{"size_pt": [300, 400], "lines": []} for _ in range(3)]
@@ -393,6 +535,13 @@ def test_classify_existing_outline_preserves_mixed_authored_outlines():
     ]
     assert cascade.classify_existing_outline(two_machine, 10)["kind"] == "machine"
 
+    # A real scan outline can include one bare prefix alongside all its
+    # timestamped rows; it is still machine-generated.
+    prefix_scan = [[1, "cst6", 1]] + [
+        [1, f"cst6-20110303141459{i:02d}", i + 1] for i in range(7)
+    ]
+    assert cascade.classify_existing_outline(prefix_scan, 10)["kind"] == "machine"
+
     three_machine = two_machine + [[1, "cst6-2011030314153557", 3]]
     assert cascade.classify_existing_outline(three_machine, 10)["kind"] == "machine"
 
@@ -419,6 +568,31 @@ def test_classify_existing_outline_preserves_mixed_authored_outlines():
         [1, "Troubleshooting", 8],
     ]
     assert cascade.classify_existing_outline(real, 10)["kind"] == "authored"
+
+    # Six scan-style rows plus one real authored heading is still mixed and
+    # must not be discarded wholesale.
+    mostly_scan_but_authored = two_machine + [
+        [1, "cst6-2011030314153557", 3],
+        [1, "cst6-2011030314154880", 4],
+        [1, "cst6-2011030314161052", 5],
+        [1, "cst6-2011030314163055", 6],
+        [1, "Operating Instructions", 8],
+    ]
+    assert (
+        cascade.classify_existing_outline(mostly_scan_but_authored, 10)["kind"]
+        == "authored"
+    )
+
+    # URI bookmark actions have simple page -1 but are valid non-page actions,
+    # not invalid destinations.
+    uri_bookmarks = [
+        [1, "Manufacturer website", -1, {"kind": 2, "uri": "https://example.com"}],
+        [1, "Support portal", -1, {"kind": 2, "uri": "https://example.com/support"}],
+    ]
+    assert cascade.classify_existing_outline(uri_bookmarks, 10)["kind"] == "authored"
+    # Plain -1 page bookmarks without an action really are invalid.
+    invalid_simple = [[1, "Website", -1], [1, "Support", -1]]
+    assert cascade.classify_existing_outline(invalid_simple, 10)["kind"] == "machine"
 
 
 def test_tiny_document_without_structure_skips_model_stages(monkeypatch):

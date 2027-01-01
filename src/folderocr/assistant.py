@@ -3,12 +3,14 @@
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import math
 import os
 import secrets
 import socket
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -270,6 +272,115 @@ class ProviderError(ValueError):
         self.non_billable = non_billable
 
 
+def _set_response_timeout(response, remaining: float) -> None:
+    """Clamp the response socket timeout to the remaining attempt budget."""
+    seen = set()
+    pending = [response, getattr(response, "fp", None)]
+    while pending:
+        obj = pending.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        pending.extend(
+            [
+                getattr(obj, "fp", None),
+                getattr(obj, "raw", None),
+                getattr(obj, "_sock", None),
+            ]
+        )
+        if callable(getattr(obj, "settimeout", None)):
+            try:
+                obj.settimeout(max(0.001, float(remaining)))
+            except Exception:  # noqa: BLE001 - best-effort socket clamp
+                pass
+
+
+def _response_chunk(response, size: int) -> bytes:
+    for obj in (response, getattr(response, "fp", None)):
+        reader = getattr(obj, "read1", None) if obj is not None else None
+        if callable(reader):
+            return reader(size)
+    return response.read(size)
+
+
+def _read_response_body(response, deadline: float, limit: int) -> bytes:
+    """Read a provider response without allowing slow bytes past ``deadline``."""
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("provider response deadline exhausted")
+        _set_response_timeout(response, remaining)
+        chunk = _response_chunk(response, 64 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("Provider response too large.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("provider response deadline exhausted")
+    return b"".join(chunks)
+
+
+def _deadline_opener(deadline: float, state: dict):
+    """Build a urllib opener whose sockets are aborted at ``deadline``.
+
+    urllib's timeout is a per-recv idle timeout, so a server trickling header
+    bytes can otherwise keep ``open()`` blocked past the absolute attempt
+    deadline. A timer closes the socket at the deadline; armed timers are
+    returned so the caller can cancel them after the request.
+    """
+    armed = []
+
+    def timed_connection(base):
+        class TimedConnection(base):
+            def connect(self):
+                super().connect()
+                sock = self.sock
+                if sock is None:
+                    return
+
+                def abort():
+                    state["expired"] = True
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:  # noqa: BLE001 - socket may already be closed
+                        pass
+                    try:
+                        sock.close()
+                    except Exception:  # noqa: BLE001 - best-effort abort
+                        pass
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    abort()
+                    return
+                timer = threading.Timer(remaining, abort)
+                timer.daemon = True
+                armed.append(timer)
+                timer.start()
+
+        return TimedConnection
+
+    http_connection = timed_connection(http.client.HTTPConnection)
+    https_connection = timed_connection(http.client.HTTPSConnection)
+
+    class DeadlineHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(http_connection, req)
+
+    class DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(https_connection, req, context=self._context)
+
+    opener = urllib.request.build_opener(
+        NoRedirect(), DeadlineHTTPHandler(), DeadlineHTTPSHandler()
+    )
+    return opener, armed
+
+
 def request(a, route, payload=None, *, timeout=90):
     config = a["config"]
     endpoint_policy(
@@ -278,14 +389,23 @@ def request(a, route, payload=None, *, timeout=90):
     headers = {"Content-Type": "application/json"}
     if a.get("key"):
         headers["Authorization"] = "Bearer " + a["key"]
+    timeout_s = max(0.001, float(timeout))
+    deadline = time.monotonic() + timeout_s
+    timed_out = {"expired": False}
+    opener, armed = _deadline_opener(deadline, timed_out)
     try:
         req = urllib.request.Request(
             a["config"]["url"].rstrip("/") + "/" + route,
             data=json.dumps(payload).encode() if payload else None,
             headers=headers,
         )
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as res:
-            return json.loads(res.read(4 * 1024 * 1024))
+        with opener.open(req, timeout=timeout_s) as res:
+            if timed_out["expired"] or time.monotonic() >= deadline:
+                raise TimeoutError("provider response deadline exhausted")
+            body = _read_response_body(res, deadline, 4 * 1024 * 1024)
+            if timed_out["expired"] or time.monotonic() >= deadline:
+                raise TimeoutError("provider response deadline exhausted")
+            return json.loads(body)
     except urllib.error.HTTPError as exc:
         messages = {
             401: "Authentication failed (401). Check the API key for this endpoint.",
@@ -302,6 +422,8 @@ def request(a, route, payload=None, *, timeout=90):
             non_billable=exc.code in NON_BILLABLE_HTTP,
         ) from None
     except urllib.error.URLError as exc:
+        if timed_out["expired"] or time.monotonic() >= deadline:
+            raise ProviderError("Provider request timed out.") from None
         if isinstance(exc.reason, TimeoutError):
             raise ProviderError("Provider request timed out.") from None
         raise ProviderError(
@@ -313,9 +435,14 @@ def request(a, route, payload=None, *, timeout=90):
     except TimeoutError:
         raise ProviderError("Provider request timed out.") from None
     except Exception as exc:
+        if timed_out["expired"] or time.monotonic() >= deadline:
+            raise ProviderError("Provider request timed out.") from None
         raise ProviderError(
             f"Provider unavailable ({getattr(exc, 'code', 'connection error')}). Check the endpoint, key and model."
         ) from None
+    finally:
+        for timer in armed:
+            timer.cancel()
 
 
 class SpendingLimit(ValueError):

@@ -795,7 +795,10 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                         analysis["findings"].append(finding)
                 for _, title, num, destination in final.get_toc(simple=False):
                     if destination.get("kind") in (
-                        fitz.LINK_URI, fitz.LINK_LAUNCH, fitz.LINK_GOTOR
+                        fitz.LINK_URI,
+                        fitz.LINK_LAUNCH,
+                        fitz.LINK_NAMED,
+                        fitz.LINK_GOTOR,
                     ):
                         continue
                     if not 1 <= num <= len(final):

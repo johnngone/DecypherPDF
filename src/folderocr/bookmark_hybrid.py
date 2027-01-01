@@ -704,6 +704,7 @@ class HybridAgent:
         progress=None,
         prep: dict | None = None,
         seed_raw=None,
+        provider=None,
         cancel=None,
         started_at: float | None = None,
     ):
@@ -735,7 +736,11 @@ class HybridAgent:
         self.provider_init_error: str | None = None
         self.client = None
         try:
-            self.client = ProviderClient(saved, db, job, timeout=self.timeout, max_retries=1)
+            self.client = (
+                provider
+                if provider is not None
+                else ProviderClient(saved, db, job, timeout=self.timeout, max_retries=1)
+            )
             self._sync_client_budget()
         except Exception as exc:  # noqa: BLE001 - provider failure must keep the seed outline
             self.provider_init_error = f"provider_init_failed:{type(exc).__name__}"
@@ -2353,7 +2358,9 @@ def run_hybrid(
     review=None,
     timeout=240.0,
     progress=None,
+    provider=None,
     cancel=None,
+    started_at: float | None = None,
 ):
     """Run the bounded hybrid staged bookmark agent in memory.
 
@@ -2366,7 +2373,7 @@ def run_hybrid(
     ``stats``, ``counts``, ``verify``, ``budget_exhausted``, ``ok``, ``seconds``,
     ``method`` (``"hybrid_staged"``), ``error`` and compact ``diagnostics``.
     """
-    started = time.monotonic()
+    started = float(started_at) if started_at is not None else time.monotonic()
     if cancel is not None:
         cancel()
     records = list(records or [])
@@ -2408,6 +2415,7 @@ def run_hybrid(
             progress=progress,
             prep=prep,
             seed_raw=seed_copy,
+            provider=provider,
             cancel=cancel,
             started_at=started,
         )

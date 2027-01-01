@@ -2082,32 +2082,77 @@ def levels_of(outline) -> dict:
     return dict(sorted(c.items(), key=lambda kv: int(kv[0])))
 
 
-def _heading_match_on_page(title: str, views, page: int):
-    """Best heading-row match for ``title`` on ``page``.
+_HEADING_IDENT = re.compile(
+    r"^\s*\(?(\d{1,2}(?:[.,]\d{1,3})*)\)?(?=[.)\s]|$)(?![.,]\d)[.)]?\s*(.*)$"
+)
 
-    Unlike the bag-of-words page score used as a fallback by the old resolver,
-    this scores short display rows and penalises matches low on the page (for
-    example table sub-labels such as ``II. Revenue service tests``).
+
+def _split_heading_ident(text: str):
+    """Return (canonical heading identifier, remaining title) for a line.
+
+    Body headings often glue the section number to the title
+    (``4.3.10.1.Localisation``) or wrap/place the number beside the title.
+    OCR also occasionally renders a dotted separator as a comma
+    (``2.1.5,1.PCMCIA card``).
     """
-    title_key = heading_key(title)
-    title_tokens = [
-        t for t in title_key.split() if t not in STOP and len(t) >= 2
-    ] or title_key.split()
-    if not title_tokens:
-        return None
-    best = None
+    match = _HEADING_IDENT.match(text)
+    if not match:
+        return None, text
+    return canonical_ident(match.group(1).replace(",", ".")), match.group(2)
+
+
+def _heading_candidates(views, page: int, max_y: float):
+    """Yield candidate heading rows as (y, text, identifier, title_text)."""
     for view in views[page - 1]:
         # Each Tok is one OCR line (already a column line on two-column
         # scans). Do not cluster by y across columns: that would merge a left
         # heading with unrelated right-column prose at the same height. Build
-        # single-line candidates plus wrapped same-column windows.
+        # single-line candidates plus wrapped same-column windows; a pure
+        # section number on the same row immediately left of the title is
+        # attached as the candidate's identifier (some OCR splits ``2.1.``
+        # and ``Basic use of the software`` into separate boxes).
         toks = sorted(view.toks, key=lambda t: (t.y, t.x0))
         line_candidates = []
         for i, tok in enumerate(toks):
             txt = tok.text.strip()
             if not txt:
                 continue
-            line_candidates.append((tok.y, txt))
+            own_ident, own_rest = _split_heading_ident(txt)
+            row_ident = None
+            if own_ident is not None and not own_rest.strip(" .,;:()-"):
+                row_ident = own_ident
+            elif own_ident is None:
+                for other in toks:
+                    if other is tok:
+                        continue
+                    if abs(other.y - tok.y) > 0.006:
+                        continue
+                    if not (
+                        other.x1 - 0.015 <= tok.x0 <= other.x1 + 0.16
+                    ):
+                        continue
+                    oid, orest = _split_heading_ident(other.text.strip())
+                    if oid is not None and not orest.strip(" .,;:()-"):
+                        row_ident = oid
+                        break
+            if row_ident is None:
+                best_prev = None
+                for other in toks:
+                    if other is tok:
+                        continue
+                    dy = tok.y - other.y
+                    if not (0.004 < dy <= 0.06):
+                        continue
+                    if abs(other.x0 - tok.x0) > 0.09:
+                        continue
+                    oid, orest = _split_heading_ident(other.text.strip())
+                    if oid is None or orest.strip(" .,;:()-"):
+                        continue
+                    if best_prev is None or dy < best_prev[0]:
+                        best_prev = (dy, oid)
+                if best_prev is not None:
+                    row_ident = best_prev[1]
+            line_candidates.append((tok.y, txt, row_ident))
             parts = [txt]
             prev = tok
             for j in range(i + 1, min(i + 3, len(toks))):
@@ -2116,40 +2161,124 @@ def _heading_match_on_page(title: str, views, page: int):
                 if gap < 0.004 or gap > 0.035 or abs(nxt.x0 - prev.x0) > 0.09:
                     break
                 parts.append(nxt.text.strip())
-                line_candidates.append((tok.y, " ".join(parts)))
+                line_candidates.append((tok.y, " ".join(parts), row_ident))
                 prev = nxt
-        for y, txt in line_candidates:
-            if not (0.025 <= y <= 0.76):
+        for y, txt, hint_ident in line_candidates:
+            if not (0.025 <= y <= max_y):
                 continue
-            if not (2 <= len(txt) <= 110):
+            found_ident, remainder = _split_heading_ident(txt)
+            if found_ident is None and hint_ident is not None:
+                found_ident = hint_ident
+                remainder = txt
+            yield y, txt, found_ident, remainder
+
+
+def _heading_text_score(title_key, title_tokens, key_text, y, bonus=0.0):
+    key = heading_key(key_text)
+    if not key:
+        return None
+    key_toks = key.split()
+    compact = key.replace(" ", "")
+    matched = sum(
+        1 for t in title_tokens if t in key_toks or (len(t) >= 4 and t in compact)
+    )
+    coverage = matched / len(title_tokens)
+    ratio = SequenceMatcher(None, title_key.replace(" ", ""), compact).ratio()
+    if coverage < 0.75 or ratio < 0.68:
+        return None
+    extra = max(0, len(key_toks) - len(title_tokens) - 1)
+    return (
+        coverage
+        + ratio
+        + bonus
+        - 1.4 * max(0.0, y - 0.35)
+        - 0.06 * extra
+    )
+
+
+def _title_match_terms(title: str):
+    title_key = heading_key(title)
+    title_tokens = [
+        t for t in title_key.split() if t not in STOP and len(t) >= 2
+    ] or title_key.split()
+    return title_key, title_tokens
+
+
+def _heading_match_on_page(
+    title: str,
+    views,
+    page: int,
+    ident: str | None = None,
+    *,
+    max_y: float = 0.76,
+    require_ident: bool = False,
+):
+    """Best heading-row match for ``title`` on ``page``.
+
+    Unlike the bag-of-words page score used as a fallback by the old resolver,
+    this scores short display rows and penalises matches low on the page (for
+    example table sub-labels such as ``II. Revenue service tests``). When the
+    TOC row has a section identifier, a candidate carrying a *different*
+    identifier is rejected; matches with the same identifier are preferred.
+    """
+    title_key, title_tokens = _title_match_terms(title)
+    if not title_tokens:
+        return None
+    wanted_ident = canonical_ident(str(ident).strip()) if ident else None
+    best = None
+    for y, txt, cand_ident, remainder in _heading_candidates(
+        views, page, max_y
+    ):
+        if not (2 <= len(txt) <= 110):
+            continue
+        if len(txt.split()) > max(len(title_tokens) + 5, 11):
+            continue
+        key_text = txt
+        bonus = 0.0
+        if wanted_ident is not None:
+            if cand_ident is None:
+                if require_ident:
+                    continue
+            elif cand_ident != wanted_ident:
                 continue
-            if len(txt.split()) > max(len(title_tokens) + 5, 11):
-                continue
-            key = heading_key(txt)
-            if not key:
-                continue
-            toks = key.split()
-            compact = key.replace(" ", "")
-            matched = sum(
-                1 for t in title_tokens
-                if t in toks or (len(t) >= 4 and t in compact)
-            )
-            coverage = matched / len(title_tokens)
-            ratio = SequenceMatcher(
-                None, title_key.replace(" ", ""), compact
-            ).ratio()
-            if coverage < 0.75 or ratio < 0.68:
-                continue
-            extra = max(0, len(toks) - len(title_tokens) - 1)
-            score = (
-                coverage
-                + ratio
-                - 1.4 * max(0.0, y - 0.35)
-                - 0.06 * extra
-            )
-            if best is None or score > best[0] + 1e-9:
-                best = (score, y, txt)
+            else:
+                key_text = remainder
+                bonus = 0.05
+        score = _heading_text_score(
+            title_key, title_tokens, key_text, y, bonus=bonus
+        )
+        if score is None:
+            continue
+        if best is None or score > best[0] + 1e-9:
+            best = (score, y, txt)
     return best
+
+
+def _heading_conflict_on_page(
+    title: str, views, page: int, ident: str | None, *, max_y: float = 0.92
+) -> bool:
+    """True when ``title`` on ``page`` carries a different section number."""
+    wanted_ident = canonical_ident(str(ident).strip()) if ident else None
+    if not wanted_ident:
+        return False
+    title_key, title_tokens = _title_match_terms(title)
+    if not title_tokens:
+        return False
+    for y, txt, cand_ident, remainder in _heading_candidates(
+        views, page, max_y
+    ):
+        if cand_ident is None or cand_ident == wanted_ident:
+            continue
+        if not (2 <= len(txt) <= 110):
+            continue
+        if len(txt.split()) > max(len(title_tokens) + 5, 11):
+            continue
+        if (
+            _heading_text_score(title_key, title_tokens, remainder, y)
+            is not None
+        ):
+            return True
+    return False
 
 
 def _refine_structured_resolution(rows, resolved, views, records, features, toc_pages):
@@ -2220,20 +2349,94 @@ def _refine_structured_resolution(rows, resolved, views, records, features, toc_
                 dest = None
             best_score = None
             if dest is not None:
-                existing_hit = _heading_match_on_page(row.title, views, dest)
-                if existing_hit is not None:
-                    best_score = existing_hit[0]
-            for p in range(max(1, lo), min(len(records), hi) + 1):
-                if p in toc_pages or p == dest:
-                    continue
-                hit = _heading_match_on_page(row.title, views, p)
-                if hit is None:
-                    continue
-                # Equal scores keep an already verified destination; when
-                # there is none, the earlier page in the structural range wins.
-                if best_score is None or hit[0] > best_score + 1e-9:
-                    dest = p
-                    best_score = hit[0]
+                if row.ident:
+                    # Only an ident-confirmed existing heading is strong
+                    # enough to skip the range scan. A title-only (unumbered)
+                    # match can be a caption or table label on the wrong page.
+                    existing_hit = _heading_match_on_page(
+                        row.title,
+                        views,
+                        dest,
+                        ident=row.ident,
+                        max_y=0.92,
+                        require_ident=True,
+                    )
+                    if existing_hit is not None:
+                        best_score = existing_hit[0]
+                    elif _heading_conflict_on_page(
+                        row.title, views, dest, row.ident, max_y=0.92
+                    ):
+                        # The page carries a different numbered heading with
+                        # this title (for example a misprinted 4.3.9.4 row
+                        # pointing at 4.3.10.7). Drop that destination; only a
+                        # matching numbered heading found below may replace it.
+                        dest = None
+                    # Otherwise keep the old destination as a fallback while
+                    # the range scan looks for confirmed/stronger evidence.
+                else:
+                    existing_hit = _heading_match_on_page(
+                        row.title, views, dest, max_y=0.92
+                    )
+                    if existing_hit is not None:
+                        best_score = existing_hit[0]
+            if best_score is not None:
+                out.append((row, dest))
+                continue
+            if row.ident:
+                confirmed = None
+                for p in range(max(1, lo), min(len(records), hi) + 1):
+                    if p in toc_pages or p == dest:
+                        continue
+                    hit = _heading_match_on_page(
+                        row.title,
+                        views,
+                        p,
+                        ident=row.ident,
+                        max_y=0.92,
+                        require_ident=True,
+                    )
+                    if hit is None:
+                        continue
+                    if confirmed is None or hit[0] > confirmed[0] + 1e-9:
+                        confirmed = (hit[0], p)
+                if confirmed is not None:
+                    best_score, dest = confirmed
+                else:
+                    # If OCR lost the heading identifier entirely, allow only
+                    # one unambiguous, high-confidence title-only match.
+                    title_hits = []
+                    for p in range(max(1, lo), min(len(records), hi) + 1):
+                        if p in toc_pages or p == dest:
+                            continue
+                        hit = _heading_match_on_page(
+                            row.title,
+                            views,
+                            p,
+                            ident=row.ident,
+                            max_y=0.76,
+                            require_ident=False,
+                        )
+                        if hit is not None and hit[0] >= 1.6:
+                            title_hits.append((hit[0], p))
+                    if title_hits:
+                        top = max(s for s, _p in title_hits)
+                        pages = sorted(
+                            {p for s, p in title_hits if s >= top - 1e-9}
+                        )
+                        if len(pages) == 1:
+                            dest = pages[0]
+                            best_score = top
+            else:
+                for p in range(max(1, lo), min(len(records), hi) + 1):
+                    if p in toc_pages or p == dest:
+                        continue
+                    hit = _heading_match_on_page(row.title, views, p)
+                    if hit is None:
+                        continue
+                    # Equal scores keep the earlier page in the structural range.
+                    if best_score is None or hit[0] > best_score + 1e-9:
+                        dest = p
+                        best_score = hit[0]
         if dest is not None and dest not in toc_pages:
             out.append((row, dest))
     return out

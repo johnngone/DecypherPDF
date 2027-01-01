@@ -17,6 +17,7 @@ import re
 import time
 
 from .assistant import Cancelled
+from .bookmark_provider import ProviderClient
 
 logger = logging.getLogger(__name__)
 WS = re.compile(r"\s+")
@@ -149,58 +150,98 @@ def extract_deterministic(records, features):
 
 MACHINE_TITLE = re.compile(r"^(?:[A-Za-z0-9_.]{1,20}[-_])?\d{10,}$")
 MACHINE_STEM = re.compile(r"^[A-Za-z0-9_.-]+\.pdf$", re.I)
+# PyMuPDF link kinds for bookmark actions that do not target a page in this
+# document: URI, LAUNCH, NAMED, GOTOR. Their simple TOC page is -1, but that
+# is a valid action, not an invalid destination.
+NON_PAGE_LINK_KINDS = {2, 3, 4, 5}
+
+
+def _toc_entry_is_nonpage_action(row) -> bool:
+    if not isinstance(row, (list, tuple)) or len(row) < 4:
+        return False
+    destination = row[3]
+    if not isinstance(destination, dict):
+        return False
+    return destination.get("kind") in NON_PAGE_LINK_KINDS
 
 
 def classify_existing_outline(outline, pages=None):
     """Conservatively identify only clearly machine-generated outlines.
 
-    Authored outlines are preserved. Machine outlines in the validation corpus
-    look like scan filenames or timestamp suffixes (for example a short prefix
-    followed by 12+ digits) or page entries outside the document. One weak cue
-    is never enough.
+    Authored outlines are preserved, including mixed outlines that contain a
+    real heading alongside scan-style rows. Machine outlines in the validation
+    corpus look like scan filenames or timestamp suffixes (for example a short
+    prefix followed by 12+ digits), or every entry has an invalid page
+    destination. Non-page bookmark actions (URI etc.) are judged by action
+    type, not by their ``-1`` simple TOC page.
     """
     if not outline:
         return {"kind": "empty", "confidence": 0.0, "reason": "no existing outline"}
     total = len(outline)
     machine = 0
     bad_pages = 0
+    stems = []
+    matched_stems = []
     for row in outline:
         if not isinstance(row, (list, tuple)) or len(row) < 3:
+            stems.append("")
             continue
         title = str(row[1] or "").strip()
         try:
             page = int(row[2])
         except (TypeError, ValueError):
             page = 0
-        if pages is not None and not (1 <= page <= pages):
+        if (
+            pages is not None
+            and not _toc_entry_is_nonpage_action(row)
+            and not (1 <= page <= pages)
+        ):
             bad_pages += 1
         stem = title.rsplit("/", 1)[-1]
-        if MACHINE_TITLE.fullmatch(stem) or MACHINE_STEM.fullmatch(stem):
+        stems.append(stem)
+        if (
+            MACHINE_TITLE.fullmatch(stem)
+            or MACHINE_STEM.fullmatch(stem)
+            or re.search(r"(?:^|[-_])[A-Za-z0-9]{2,12}[-_]\d{12,}$", stem)
+        ):
+            matched_stems.append(stem)
+    # A scan outline may have one bare prefix row alongside its timestamped
+    # rows (for example "cst6" + "cst6-2011030314145963"). That shared bare
+    # prefix is machine-generated too, not an authored mixed outline.
+    machine_prefixes = {
+        re.sub(r"[-_]\d{10,}$", "", stem).casefold()
+        for stem in matched_stems
+        if re.search(r"[-_]\d{10,}$", stem)
+    }
+    for stem in stems:
+        if not stem:
+            continue
+        is_machine = (
+            MACHINE_TITLE.fullmatch(stem)
+            or MACHINE_STEM.fullmatch(stem)
+            or re.search(r"(?:^|[-_])[A-Za-z0-9]{2,12}[-_]\d{12,}$", stem)
+            or stem.casefold() in machine_prefixes
+        )
+        if is_machine:
             machine += 1
-        elif re.search(r"(?:^|[-_])[A-Za-z0-9]{2,12}[-_]\d{12,}$", stem):
-            machine += 1
-    def overwhelming(count):
-        if total < 2:
-            return False
-        # Two-entry all-machine outlines are unambiguous; larger outlines must
-        # be overwhelmingly machine-generated so mixed authored rows survive.
-        if total == 2:
-            return count == 2
-        return count >= 3 and count / total >= 0.85
 
-    if overwhelming(machine):
+    if total >= 2 and machine == total:
         return {
             "kind": "machine",
             "confidence": round(machine / total, 2),
             "reason": f"{machine}/{total} entries are scan/timestamp names",
         }
-    if overwhelming(bad_pages):
+    if total >= 2 and bad_pages == total:
         return {
             "kind": "machine",
             "confidence": round(bad_pages / total, 2),
             "reason": f"{bad_pages}/{total} entries have invalid pages",
         }
-    return {"kind": "authored", "confidence": 1.0 - machine / total, "reason": "real title structure"}
+    return {
+        "kind": "authored",
+        "confidence": round(1.0 - machine / total, 2),
+        "reason": "real title structure" if not machine else "mixed outline with authored entries",
+    }
 
 
 def _lines_have_heading_evidence(lines):
@@ -380,19 +421,62 @@ def _prune_unverified_candidate(candidate, current, lines, pages):
     }
     kept = []
     dropped = []
+    # Track the candidate hierarchy while pruning. If a parent is removed,
+    # its descendants must not silently attach to the previous chapter; hold
+    # the whole subtree out of the accepted outline instead.
+    stack: list[tuple[int, bool]] = []
+    malformed_hold_level: int | None = None
     for level, title, page in candidate or []:
-        if not (1 <= page <= pages):
-            dropped.append({"title": title, "page": page, "reason": "page_out_of_range"})
+        title = str(title or "").strip()
+        try:
+            level = max(1, min(6, int(level)))
+            page = int(page)
+        except (TypeError, ValueError):
+            dropped.append(
+                {
+                    "title": title,
+                    "page": page,
+                    "reason": "malformed_row",
+                    "held_for_review": True,
+                }
+            )
+            # The malformed row's level is unknown. Hold deeper following
+            # rows until a row at or above the last known level resets us.
+            malformed_hold_level = stack[-1][0] if stack else 0
             continue
-        if (title, page) in protected:
-            # Seed rows are protected even if their evidence is borderline.
+        if malformed_hold_level is not None:
+            if level > malformed_hold_level:
+                dropped.append(
+                    {
+                        "title": title,
+                        "page": page,
+                        "reason": "parent_malformed",
+                        "held_for_review": True,
+                    }
+                )
+                continue
+            malformed_hold_level = None
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        ancestor_dropped = any(is_dropped for _lvl, is_dropped in stack)
+        reason = None
+        if ancestor_dropped:
+            reason = "parent_unverified"
+        elif not (1 <= page <= pages):
+            reason = "page_out_of_range"
+        elif (title, page) not in protected:
+            strict, evidence = V.validate_page(lines[page - 1], title, strict=True)
+            if not (strict or V.lenient_destination(lines[page - 1], title, evidence)):
+                reason = "unverified_destination"
+        if reason is None:
             kept.append([level, title, page])
+            stack.append((level, False))
             continue
-        strict, evidence = V.validate_page(lines[page - 1], title, strict=True)
-        if strict or V.lenient_destination(lines[page - 1], title, evidence):
-            kept.append([level, title, page])
-        else:
-            dropped.append({"title": title, "page": page, "reason": "unverified_destination"})
+        entry = {"title": title, "page": page, "reason": reason}
+        if reason == "parent_unverified":
+            entry["held_for_review"] = True
+        dropped.append(entry)
+        stack.append((level, True))
     return _normalize_outline(kept, pages), dropped
 
 
@@ -612,9 +696,30 @@ def assist(
         budget = assistant.bookmark_budget(config, pages)
     except Exception:
         budget = {"calls": 32, "seconds": 600, "provider": "other"}
-    base_seconds = float(budget.get("seconds") or 600)
-    model_budget_seconds = min(1800.0, max(600.0, base_seconds * 2))
-    model_deadline = time.monotonic() + model_budget_seconds
+    total_calls = max(0, int(budget.get("calls") or 0))
+    total_seconds = max(0.0, float(budget.get("seconds") or 0.0))
+    model_started = time.monotonic()
+    model_deadline = model_started + total_seconds
+    # One shared provider, attempt counter and wall-clock deadline across the
+    # patch-only and hybrid stages (including retries/format fallbacks).
+    shared_provider = None
+    if total_calls > 0 and total_seconds > 0:
+        try:
+            shared_provider = ProviderClient(
+                saved,
+                db,
+                job,
+                timeout=240.0,
+                max_retries=1,
+                deadline=model_deadline,
+                attempt_limit=total_calls,
+            )
+        except Exception as exc:  # noqa: BLE001 - provider setup must not break cascade
+            logger.warning(
+                "Bookmark provider setup failed: %s", type(exc).__name__
+            )
+            shared_provider = None
+    model_available = shared_provider is not None
     checked()
 
     from .bookmark_patch import run_patch_only
@@ -623,17 +728,15 @@ def assist(
     current_quality = quality
     final_method = "deterministic"
 
-    try_patch = should_try_patch(
+    try_patch = model_available and should_try_patch(
         {"outline": current, "method": method, "quality": current_quality}
     )
     if fragmented:
         try_patch = False
     if try_patch:
         try:
-            patch_calls = min(12, max(4, int(budget.get("calls") or 12)))
-            patch_seconds = min(
-                600.0, base_seconds, max(0.0, model_deadline - time.monotonic())
-            )
+            patch_calls = min(12, total_calls)
+            patch_seconds = total_seconds
             checked()
             patch_result = run_patch_only(
                 seed_outline=current,
@@ -646,7 +749,9 @@ def assist(
                 max_calls=patch_calls,
                 max_seconds=patch_seconds,
                 max_rounds=5,
+                provider=shared_provider,
                 cancel=checked,
+                started_at=model_started,
             )
             checked()
             candidate = _normalize_outline(patch_result.get("outline"), pages)
@@ -707,7 +812,8 @@ def assist(
     # allowed by the provider policy.
     images_allowed = config.get("mode") == "local" or bool(config.get("images"))
     try_hybrid = (
-        document is not None
+        model_available
+        and document is not None
         and images_allowed
         and should_try_hybrid(
             {"outline": current, "method": method, "quality": current_quality},
@@ -718,10 +824,8 @@ def assist(
         try:
             from .bookmark_hybrid import run_hybrid
 
-            hybrid_calls = min(100, max(64, int(budget.get("calls") or 32)))
-            hybrid_seconds = min(
-                model_budget_seconds, max(0.0, model_deadline - time.monotonic())
-            )
+            hybrid_calls = total_calls
+            hybrid_seconds = total_seconds
             body_extract = method not in {
                 "structured_toc",
                 "structured_toc_flat",
@@ -745,7 +849,9 @@ def assist(
                 max_seconds=hybrid_seconds,
                 body_extract=body_extract,
                 review=review,
+                provider=shared_provider,
                 cancel=checked,
+                started_at=model_started,
             )
             checked()
             candidate = _normalize_outline(hybrid_result.get("outline"), pages)
