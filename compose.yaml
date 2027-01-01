@@ -1,7 +1,7 @@
 services:
   decypherpdf:
     build: .
-    image: ghcr.io/johnngone/decypherpdf:0.7.5
+    image: ghcr.io/johnngone/decypherpdf:0.7.6
     restart: unless-stopped
     ports:
       - "18081:8080"

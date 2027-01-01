@@ -1,3 +1,12 @@
+# DecypherPDF 0.7.6
+
+- Resolve numbered printed contents against the matching section identifier, so repeated labels such as Localisation and Purpose link to their own numbered heading pages; keep OCR-separated heading identifiers and digit-leading titles such as 5G and 3D intact.
+- Use body-openers and conservative glued-word splitting for section-index manuals: wrong printed-index labels no longer override the visible section heading.
+- Parse complete overhaul manual sub-procedure tables, including missing numerals, missing folios, wrapped titles, and repaired chapter metadata; resolve by chapter/section header with printed folio preference.
+- Protect authored outlines, including mixed authored/machine outlines and non-page bookmark actions (URI, launch, named, GoToR); replace only outlines that are entirely scan filenames/timestamps or entirely invalid destinations.
+- Prune unverified model-added bookmark rows without re-parenting their children: unverified parents and malformed parent rows hold their subtrees for review, while verified seed rows stay protected.
+- Enforce the configured bookmark model limits across patch-only and hybrid stages with one shared provider, attempt counter, and wall-clock deadline; bound retries, response reads, and trickling HTTP responses/headers against the same deadline.
+
 # DecypherPDF 0.7.5
 
 - Add a deterministic-first automatic bookmark cascade: improved printed-TOC/index parsing, composite and spread folio resolution, numbering hierarchy, and gated cleanup/foldout fallbacks.

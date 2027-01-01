@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>decypherpdf</Name>
-  <Repository>ghcr.io/johnngone/decypherpdf:0.7.5</Repository>
+  <Repository>ghcr.io/johnngone/decypherpdf:0.7.6</Repository>
   <Registry>https://ghcr.io/johnngone/decypherpdf</Registry>
   <Network>bridge</Network><Privileged>false</Privileged>
   <Support>https://github.com/johnngone/DecypherPDF/issues</Support>
