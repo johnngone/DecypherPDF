@@ -302,12 +302,16 @@ def request(a, route, payload=None, *, timeout=90):
             non_billable=exc.code in NON_BILLABLE_HTTP,
         ) from None
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise ProviderError("Provider request timed out.") from None
         raise ProviderError(
             f"Provider unavailable ({getattr(exc, 'code', 'connection error')}). Check the endpoint, key and model.",
             non_billable=isinstance(
                 exc.reason, (ConnectionRefusedError, socket.gaierror)
             ),
         ) from None
+    except TimeoutError:
+        raise ProviderError("Provider request timed out.") from None
     except Exception as exc:
         raise ProviderError(
             f"Provider unavailable ({getattr(exc, 'code', 'connection error')}). Check the endpoint, key and model."

@@ -1,3 +1,10 @@
+# DecypherPDF 0.7.5
+
+- Add a deterministic-first automatic bookmark cascade: improved printed-TOC/index parsing, composite and spread folio resolution, numbering hierarchy, and gated cleanup/foldout fallbacks.
+- Run conditional patch-only model edits for weak seeds and staged hybrid extraction as a last resort, using the configured OpenAI-compatible provider. Cloud image opt-out is respected and Qwen thinking stays disabled.
+- Preserve authored outlines and replace only clearly machine-generated scan/timestamp outlines. Verified seed rows are protected from model deletion, moves, and budget/timeout failures.
+- Keep the latest hierarchy, wrapped-heading, duplicate-title, and destination validation fixes, and classify local provider timeouts separately for retry handling.
+
 # DecypherPDF 0.7.4
 
 - Clarify assistant spending limits: reservations are released for confirmed non-billable failures, estimates are kept when billing is uncertain, and valid reported usage is used when available.

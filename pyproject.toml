@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decypherpdf"
-version = "0.7.4"
+version = "0.7.5"
 description = "Smart scan compression, OCR, review and source archiving"
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.12"

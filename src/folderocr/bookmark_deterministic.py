@@ -1,0 +1,1850 @@
+"""Deterministic bookmark extraction (printed TOC and structural heuristics).
+
+Extracts PDF outline entries ``[level, title, page]`` from OCR page records and
+per-page features without an LLM.  The public entry point is ``extract_v2``.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from typing import Iterable
+
+from .smart import heading_key
+
+# ---------------------------------------------------------------------------
+# basic text / geometry helpers
+# ---------------------------------------------------------------------------
+DOTS = re.compile(r"(?:\.\s*){2,}|[.·…_]{3,}")
+WS = re.compile(r"\s+")
+NUM_ID = re.compile(r"^(\d{1,2}(?:\.\d{1,3})*)[.)]?$")
+NUM_ID_TITLE = re.compile(r"^(\d{1,2}(?:\.\d{1,3})*)[.)]?\s+(\S.*)$")
+NUM_ID_GLUED = re.compile(r"^(\d{1,2}(?:\.\d{1,3})*)[.)]?\s*([A-Za-z].*)$")
+PLAIN_ID = re.compile(r"^(\d{1,2})[.)]$")
+COMPOSITE_FOLIO = re.compile(r"^[.\s]*([A-Za-z]{0,4}\s*\d{1,4})\s*[-–]\s*(\d{1,3}(?:\.\d)?)[.\s]*$")
+INT_FOLIO = re.compile(r"^[.\s]*(\d{1,3})[.\s]*$")
+ROMAN_FOLIO = re.compile(r"^[.\s]*([ivxlcdm]+)[.\s]*$", re.I)
+
+
+def clean_title(text: str) -> str:
+    text = DOTS.sub(" ", text)
+    text = text.replace("\u2019", "'").replace("\u2013", "-").replace("\u2014", "-")
+    text = text.replace("•", " ").replace("●", " ").replace("▪", " ")
+    text = WS.sub(" ", text).strip()
+    text = text.lstrip(" .,;:·…_-•●▪")
+    text = text.strip(" ,;:·…_-•●▪")
+    # keep abbreviation dots such as "G.E." or "U.S."; strip sentence-ending dot
+    if text.endswith(".") and not re.search(r"(?:^|[\s(])(?:[A-Za-z]\.)+$", text):
+        text = text[:-1].strip()
+    text = text.strip(" ,;:·…_-•●▪")
+    text = re.sub(r"\s+([,.;:?)])", r"\1", text)
+    text = re.sub(r"([(])\s+", r"\1", text)
+    return text.strip()
+
+
+def strip_leader(text: str) -> str:
+    return clean_title(text)
+
+
+@dataclass(frozen=True)
+class Tok:
+    text: str
+    x0: float
+    x1: float
+    y: float
+
+
+@dataclass
+class View:
+    page: int
+    half: int  # 0 left/single, 1 right
+    width: float
+    height: float
+    toks: list[Tok]
+
+    @property
+    def is_spread_half(self) -> bool:
+        return self.half >= 0 and self.width < 0.99  # marker set by builder
+
+
+def page_views(records) -> list[list[View]]:
+    """Split wide spread records into independent left/right page views."""
+    out = []
+    for n, rec in enumerate(records, 1):
+        w, h = rec.get("size_pt") or (0, 0)
+        if not w or not h:
+            out.append([])
+            continue
+        spread = w > 1.22 * h
+        raw = []
+        for ln in rec["lines"]:
+            q = ln.get("quad")
+            text = WS.sub(" ", ln["text"]).strip()
+            if not q or not text:
+                continue
+            xs = [pt[0] for pt in q]
+            ys = [pt[1] for pt in q]
+            x0, x1 = min(xs), max(xs)
+            y = sum(ys) / 4
+            if q[1][0] <= q[0][0]:
+                continue
+            raw.append((text, x0, x1, y))
+        views = []
+        ranges = [(0, w * 0.5, 0), (w * 0.5, w, 1)] if spread else [(0, w, 0)]
+        for lo, hi, half in ranges:
+            span = hi - lo
+            vw = span
+            toks = []
+            for text, x0, x1, y in raw:
+                cx = (x0 + x1) / 2
+                if not (lo <= cx < hi):
+                    continue
+                if spread:
+                    # local normalized x inside the half-width page
+                    nx0 = max(0.0, (x0 - lo) / span)
+                    nx1 = min(1.0, (x1 - lo) / span)
+                    vw = span
+                else:
+                    nx0, nx1, vw = x0 / span, x1 / span, span
+                toks.append(Tok(text, nx0, nx1, y / h))
+            views.append(View(n, half, vw, h, sorted(toks, key=lambda t: (t.y, t.x0))))
+        out.append(views)
+    return out
+
+
+def cluster_rows(toks: Iterable[Tok], tol: float = 0.0055) -> list[list[Tok]]:
+    rows: list[list[Tok]] = []
+    ys: list[float] = []
+    for tok in sorted(toks, key=lambda t: (t.y, t.x0)):
+        if rows and abs(tok.y - ys[-1]) <= tol:
+            rows[-1].append(tok)
+            ys[-1] = sum(t.y for t in rows[-1]) / len(rows[-1])
+        else:
+            rows.append([tok])
+            ys.append(tok.y)
+    return [sorted(row, key=lambda t: t.x0) for row in rows]
+
+
+def row_text(row: Iterable[Tok]) -> str:
+    return WS.sub(" ", " ".join(t.text for t in row)).strip()
+
+
+def is_dots(text: str) -> bool:
+    return not re.search(r"[A-Za-z0-9]", text) and bool(re.search(r"[.·…_]", text))
+
+
+def parse_page_token(text: str):
+    t = text.strip()
+    if (m := COMPOSITE_FOLIO.fullmatch(t)):
+        return ("composite", re.sub(r"\s+", "", m[1]).upper(), int(m[2].replace(".", "")))
+    if (m := INT_FOLIO.fullmatch(t)):
+        return ("int", int(m[1]))
+    if (m := ROMAN_FOLIO.fullmatch(t)):
+        return ("roman", m[1].lower())
+    return None
+
+
+# ---------------------------------------------------------------------------
+# generic printed TOC parser
+# ---------------------------------------------------------------------------
+@dataclass
+class TocRow:
+    source: int          # PDF page where the TOC row appears
+    view_half: int
+    y: float
+    ident: str
+    title: str
+    folio: tuple | None  # ("int", n) | ("composite", prefix, num) | ("roman", s)
+    x_title: float = 0.0
+    raw: str = ""
+
+    @property
+    def level_hint(self) -> int:
+        if self.ident and "." in self.ident:
+            return self.ident.count(".") + 1
+        if self.ident:
+            return 1
+        return 0
+
+
+TOC_HEADER_WORDS = {
+    "table of contents", "table of contents continued", "contents", "contents continued",
+    "contents cont", "section paragraph title page", "section paragraph", "title page",
+    "page", "section", "paragraph", "title", "figure no", "list of illustrations",
+    "list of illustrations continued", "list of figures", "list of tables", "list of tables continued",
+    "page no", "no", "figure", "figures", "tables", "list of illustrations title page",
+    "section title page", "section paragraph page",
+}
+
+
+def toc_label(view: View) -> str | None:
+    for tok in view.toks:
+        if tok.y > 0.27:
+            break
+        key = heading_key(tok.text)
+        if not key:
+            continue
+        if key in {"contents", "table of contents"}:
+            return "contents"
+        if key.startswith(("contents cont", "table of contents cont")):
+            return "contents-cont"
+        if key.startswith(("list of illustrations", "list of figures", "list of tables")):
+            return "list"
+        if key in {"figures", "tables", "illustrations"}:
+            return "list"
+    return None
+
+
+def looks_like_toc_row(row: list[Tok], view: View) -> bool:
+    text = row_text(row)
+    if len(text) < 4:
+        return False
+    # right-hand number token
+    has_page = any(t.x0 > 0.55 and parse_page_token(t.text) for t in row)
+    has_leader = bool(DOTS.search(text))
+    has_ident = any(t.x0 < 0.35 and (NUM_ID.fullmatch(t.text.strip()) or NUM_ID_TITLE.match(t.text.strip()) or PLAIN_ID.fullmatch(t.text.strip())) for t in row)
+    # a right-hand page number embedded at end of the row text
+    if re.search(r"[.·…_\s]{2,}\d{1,3}$", text):
+        has_leader = True
+    return has_leader or (has_ident and has_page)
+
+
+def _page_token_for(tok: Tok):
+    t = tok.text.strip()
+    if not t or is_dots(t) or tok.x0 < 0.50:
+        return None
+    parsed = parse_page_token(t)
+    if parsed is None and re.fullmatch(r"[Il]\d{1,2}", t):
+        parsed = ("int", int("1" + t[1:]))
+    return parsed
+
+
+def parse_toc_view(view: View, source: int) -> list[TocRow]:
+    # Separate right-aligned page-number tokens before clustering so vertical
+    # skew on scanned TOC pages cannot mix a folio with the neighbouring row.
+    left_toks: list[Tok] = []
+    page_toks: list[tuple[Tok, tuple]] = []
+    for tok in view.toks:
+        parsed = _page_token_for(tok)
+        if parsed is not None:
+            page_toks.append((tok, parsed))
+        else:
+            left_toks.append(tok)
+    rows = cluster_rows([t for t in left_toks if 0.05 <= t.y <= 0.945], tol=0.0065)
+    row_ys = [sum(t.y for t in row) / len(row) for row in rows]
+
+    # estimate per-view vertical offset between folio column and title rows
+    skew = 0.0
+    if rows and page_toks:
+        offs = []
+        for tok, _ in page_toks:
+            j = min(range(len(rows)), key=lambda i: abs(row_ys[i] - tok.y))
+            if abs(row_ys[j] - tok.y) <= 0.04:
+                offs.append(tok.y - row_ys[j])
+        if offs:
+            offs.sort()
+            skew = offs[len(offs) // 2]
+    # globally assign each page token to its nearest row
+    pairs = []
+    for ti, (tok, parsed) in enumerate(page_toks):
+        for ri, ry in enumerate(row_ys):
+            d = abs((ry + skew) - tok.y)
+            if d <= 0.024:
+                pairs.append((d, ti, ri))
+    pairs.sort()
+    page_for_row: dict[int, tuple] = {}
+    used_toks = set()
+    for _d, ti, ri in pairs:
+        if ti in used_toks or ri in page_for_row:
+            continue
+        used_toks.add(ti)
+        page_for_row[ri] = page_toks[ti][1]
+
+    parsed: list[TocRow] = []
+    for ri, row in enumerate(rows):
+        text = row_text(row)
+        if not text:
+            continue
+        y = row_ys[ri]
+        key = heading_key(text)
+        if key in TOC_HEADER_WORDS:
+            continue
+        # garbage footer lines (sheet footers etc.)
+        if re.search(r"(?i)\b(?:doc\s*no|sheet\s+\d+\s+of|revision:|confidential|this document and any information|pce operational user manual)\b", text):
+            continue
+
+        embedded_page = page_for_row.get(ri)
+        # 1. OCR merged "page next-id" line, e.g. "1 2.0" or "5 2.1"
+        if len(row) == 1:
+            m = re.fullmatch(r"(\d{1,3})\s+(\d{1,2}(?:\.\d{1,3})*)[.)]?", text.strip())
+            if m:
+                page_no = int(m[1])
+                ident = m[2]
+                for prev in reversed(parsed):
+                    if prev.source == source and prev.view_half == view.half and prev.folio is None and prev.y > y - 0.05:
+                        prev.folio = ("int", page_no)
+                        break
+                parsed.append(TocRow(source, view.half, y, ident, "", None, 0.15, text))
+                continue
+
+        # 2. separate tokens by column
+        ident = ""
+        title_parts: list[str] = []
+        title_x = None
+        for tok in row:
+            t = tok.text.strip()
+            if not t or is_dots(t):
+                continue
+            if tok.x0 < 0.36 and not ident:
+                m = NUM_ID.fullmatch(t)
+                if m:
+                    ident = m[1]
+                    continue
+                m = NUM_ID_TITLE.match(t) or (
+                    NUM_ID_GLUED.match(t) if re.search(r"[.)]\s*[A-Za-z]|[A-Za-z]$", t[1:]) and tok.x0 < 0.22 else None
+                )
+                # identifier + title in one token
+                if m and tok.x0 < 0.22:
+                    ident = m[1]
+                    rest = clean_title(m[2])
+                    if rest:
+                        title_parts.append(rest)
+                        title_x = tok.x0
+                    continue
+                m = PLAIN_ID.fullmatch(t)
+                if m and tok.x0 < 0.25:
+                    ident = m[1]
+                    continue
+            if ident and not title_parts and tok.x0 < 0.30 and re.fullmatch(r"\d{1,2}", t):
+                # OCR split "3.1. 3 On-board Batteries" into two tokens
+                ident = f"{ident}.{t}"
+                continue
+            # title token: embedded trailing leader+number (e.g. "BACKGROUND ..... 4")
+            m = re.match(r"^(.*?)[.·…_\s]{3,}(\d{1,3})\s*$", t)
+            if m and tok.x0 < 0.85 and len(clean_title(m[1])) >= 2 and not clean_title(m[1]).isdigit():
+                if embedded_page is None:
+                    embedded_page = ("int", int(m[2]))
+                t = m[1]
+            cleaned = clean_title(t)
+            if not cleaned:
+                continue
+            if re.fullmatch(r"[\d\s]+", cleaned):
+                # stray number in title column: usually a page number
+                if tok.x0 > 0.45 and re.fullmatch(r"\d{1,3}", cleaned):
+                    if embedded_page is None:
+                        embedded_page = ("int", int(cleaned))
+                continue
+            if title_x is None:
+                title_x = tok.x0
+            title_parts.append(cleaned)
+
+        title = clean_title(" ".join(title_parts))
+        # drop page-header remnants (running headers / footers mixed in title column)
+        if not ident and heading_key(title) in TOC_HEADER_WORDS:
+            continue
+        if not ident and not title:
+            continue
+        if re.search(r"(?i)\b(?:doc\s*no|sheet\s+\d+\s+of|revision:|confidential|this document and any information)\b", title):
+            continue
+
+        page_val = embedded_page
+
+        # 3. attach continuation/title-only rows or create new row
+        prev = parsed[-1] if parsed else None
+        same_view = prev is not None and prev.source == source and prev.view_half == view.half
+        if not ident:
+            if (
+                same_view and prev.ident and not prev.title
+                and y - prev.y <= 0.035 and title_x is not None and title_x < 0.45
+            ):
+                prev.title = title
+                prev.x_title = title_x
+                if page_val is not None and prev.folio is None:
+                    prev.folio = page_val
+                prev.raw += " | " + text
+                continue
+            prev_raw_text = prev.raw.split(" | ")[-1].strip() if same_view and prev else ""
+            prev_ends_period = bool(re.search(r"(?<!\.)\.\s*$", prev_raw_text))
+            prev_ends_leader = bool(re.search(r"[.·…_]{2,}\s*$", prev_raw_text))
+            wrapped = (
+                same_view and prev.title and prev.folio is None
+                and y - prev.y <= 0.032
+                and (title_x is not None and abs(title_x - prev.x_title) <= 0.12)
+                and page_val is not None
+                and (bool(prev.ident) or not prev_ends_period or prev_ends_leader)
+            )
+            if wrapped:
+                prev.title = clean_title(prev.title + " " + title)
+                prev.folio = page_val
+                prev.raw += " | " + text
+                continue
+            if not title:
+                continue
+            new = TocRow(source, view.half, y, "", title, page_val, title_x or 0.0, text)
+            parsed.append(new)
+            continue
+
+        # ident present
+        if (
+            same_view and prev is not None and prev.ident and not prev.title
+            and y - prev.y <= 0.035 and page_val is None
+        ):
+            # identifier line immediately followed by title-only line
+            prev.ident, prev.title = ident, title
+            prev.y = y
+            continue
+        parsed.append(TocRow(source, view.half, y, ident, title, page_val, title_x or 0.0, text))
+    return parsed
+
+
+def detect_toc_pages(views: list[list[View]]) -> list[tuple[int, int]]:
+    """Return (page, half) views that look like printed contents tables."""
+    found: list[tuple[int, int]] = []
+    front_limit = min(len(views), 12)
+    for p_idx in range(1, front_limit + 1):
+        for view in views[p_idx - 1]:
+            if toc_label(view) in {"contents", "contents-cont"}:
+                found.append((p_idx, view.half))
+    # continuation pages: directly after a labeled toc, same half, no label
+    # (or contents-cont), layout still looks like a table of contents
+    changed = True
+    while changed and found:
+        changed = False
+        last_pages = sorted({p for p, _ in found})
+        last = last_pages[-1]
+        nxt = last + 1
+        if nxt > len(views):
+            break
+        for view in views[nxt - 1]:
+            if any(p == nxt and h == view.half for p, h in found):
+                continue
+            label = toc_label(view)
+            if label == "list":
+                continue
+            rows = parse_toc_view(view, nxt)
+            good = [r for r in rows if r.title and r.folio is not None]
+            # reject prose pages: many long lowercase lines
+            long_lower = sum(
+                1 for t in view.toks
+                if len(t.text) >= 50 and sum(c.islower() for c in t.text) >= 25
+            )
+            row_count = max(1, len(cluster_rows(view.toks)))
+            if (
+                len(good) >= 2
+                and len(good) >= 0.35 * row_count
+                and label in (None, "contents", "contents-cont")
+                and long_lower <= 2
+            ):
+                found.append((nxt, view.half))
+                changed = True
+    # unlabeled structured TOC pages: dense rows with
+    # left section identifiers and right numeric page column
+    if not found:
+        for p_idx in range(1, min(len(views), 7) + 1):
+            for view in views[p_idx - 1]:
+                if toc_label(view) == "list":
+                    continue
+                rows = cluster_rows(view.toks)
+                ident_rows = 0
+                for row in rows:
+                    text = row_text(row)
+                    if len(text) < 5:
+                        continue
+                    has_left_id = any(t.x0 < 0.30 and NUM_ID.fullmatch(t.text.strip()) for t in row)
+                    has_right_num = any(t.x0 > 0.55 and parse_page_token(t.text) for t in row) or bool(
+                        re.search(r"[.·…\s]{2,}\d{1,3}$", text)
+                    )
+                    if has_left_id and has_right_num:
+                        ident_rows += 1
+                if ident_rows >= 6:
+                    found.append((p_idx, view.half))
+    return sorted(set(found))
+
+
+def parse_structured_toc(views: list[list[View]]):
+    pages = detect_toc_pages(views)
+    rows: list[TocRow] = []
+    for p_idx, half in pages:
+        view = next(v for v in views[p_idx - 1] if v.half == half)
+        rows.extend(parse_toc_view(view, p_idx))
+    # drop junk rows
+    cleaned = []
+    seen = set()
+    for r in rows:
+        r.title = clean_title(r.title)
+        if not r.title or len(r.title) < 2:
+            continue
+        if not re.search(r"[A-Za-z]{2}", r.title):
+            continue
+        if heading_key(r.title) in TOC_HEADER_WORDS or heading_key(r.title) in {
+            "list of illustrations", "list of tables", "list of figures",
+        }:
+            continue
+        if not r.ident and r.folio is None and not DOTS.search(r.raw):
+            continue
+        key = (r.source, r.ident, r.title.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(r)
+    return pages, cleaned
+
+
+# ---------------------------------------------------------------------------
+# page anchors and destination verification
+# ---------------------------------------------------------------------------
+
+STOP = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into",
+    "is", "of", "on", "or", "that", "the", "their", "this", "to", "under", "upon",
+    "using", "was", "were", "with",
+}
+PAGE_OF = re.compile(r"(?i)\bPage\s+(\d{1,3})\s+of\s+\d+\b")
+SHEET_OF = re.compile(r"(?i)\bSheet\s+(\d{1,3})\s+of\s+\d+\b")
+DOC_RUN = re.compile(r"\b\d{4,5}\.[A-Za-z0-9]+\s*[-–]\s*(\d{1,3})\b")
+COMP_FOOT = re.compile(r"^[.\s]*([A-Za-z]{0,4}\s*\d{1,4})\s*[-–]\s*(\d{1,3})\b")
+PLAIN_NUM = re.compile(r"^[.\s]*(\d{1,3})[.\s]*$")
+
+
+@dataclass
+class PageInfo:
+    page: int
+    text: str
+    key: str
+    words: set[str]
+    compact: str
+    views: list[View]
+
+
+class PageIndex:
+    def __init__(self, records, features, views, toc_pages: set[int]):
+        self.n = len(records)
+        self.pages: dict[int, PageInfo] = {}
+        self.int_map: dict[int, int] = {}
+        self.comp_map: dict[tuple[str, int], int] = {}
+        self.comp_anchors: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self.comp_pages: dict[str, list[int]] = defaultdict(list)
+        int_candidates: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+        comp_candidates: dict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
+        for p, (rec, views_for_page) in enumerate(zip(records, views), 1):
+            toks = [t for v in views_for_page for t in v.toks]
+            text = WS.sub(" ", " ".join(t.text for t in toks))
+            key = heading_key(text)
+            info = PageInfo(p, text, key, set(key.split()), key.replace(" ", ""), views_for_page)
+            self.pages[p] = info
+            if p in toc_pages:
+                continue
+            # feature folio (low weight; supports plain integer folios)
+            folio = features[p - 1].get("folio") if p - 1 < len(features) else None
+            if isinstance(folio, int) and 1 <= folio <= self.n:
+                int_candidates[folio].append((p, 2, "feature"))
+            seen_page_of = set()
+            for view in views_for_page:
+                top = [t for t in view.toks if t.y < 0.16]
+                bottom = [t for t in view.toks if t.y > 0.87]
+                top_text = row_text(top)
+                bottom_rows = cluster_rows(bottom, tol=0.008)
+                # Page N of M / Sheet N of M headers & footers
+                for rx in (PAGE_OF, SHEET_OF):
+                    m = rx.search(top_text) or rx.search(row_text(bottom))
+                    if m and int(m[1]) not in seen_page_of:
+                        seen_page_of.add(int(m[1]))
+                        int_candidates[int(m[1])].append((p, 4, rx.pattern))
+                # running document headers like 84550.1B-5
+                for m in DOC_RUN.finditer(top_text):
+                    int_candidates[int(m[1])].append((p, 4, "doc_run"))
+                # composite footer (e.g. 1-12)
+                for row in bottom_rows:
+                    txt = row_text(row)
+                    if sum(t.y for t in row) / len(row) < 0.92:
+                        continue
+                    m = COMP_FOOT.match(txt)
+                    if m and len(txt) <= 40:
+                        prefix = re.sub(r"\s+", "", m[1]).upper()
+                        num = int(m[2])
+                        comp_candidates[(prefix, num)].append((p, 4))
+                # plain footer page number (low weight)
+                if bottom_rows:
+                    last_txt = row_text(bottom_rows[-1])
+                    m = PLAIN_NUM.fullmatch(last_txt)
+                    if m:
+                        int_candidates[int(m[1])].append((p, 1, "footer"))
+        # choose best physical page for each printed number
+        for num, cands in int_candidates.items():
+            by_page: dict[int, int] = defaultdict(int)
+            for page, weight, _src in cands:
+                by_page[page] += weight
+            if by_page:
+                # highest weight wins; ties prefer anchor-type weight then earliest page
+                best_page = max(by_page.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+                # require reasonable support (weight >=2 or repeated plain footer)
+                if by_page[best_page] >= 2:
+                    self.int_map[num] = best_page
+        for (prefix, num), cands in comp_candidates.items():
+            by_page: dict[int, int] = defaultdict(int)
+            for page, weight in cands:
+                by_page[page] += weight
+            if by_page:
+                page = max(by_page.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+                self.comp_map[(prefix, num)] = page
+                self.comp_anchors[prefix].append((num, page))
+        for prefix, items in self.comp_anchors.items():
+            self.comp_anchors[prefix] = sorted(set(items))
+            self.comp_pages[prefix] = sorted({p for _, p in items})
+
+    def find_composite(self, prefix: str, num: int) -> int | None:
+        if (page := self.comp_map.get((prefix, num))) is not None:
+            return page
+        anchors = self.comp_anchors.get(prefix, [])
+        pred = [(n, p) for n, p in anchors if n <= num]
+        succ = [(n, p) for n, p in anchors if n >= num]
+        if pred:
+            n, p = pred[-1]
+            if 0 <= num - n <= 30 and 1 <= p + (num - n) <= self.n:
+                # do not run past next prefix page
+                cand = p + (num - n)
+                if cand not in {q for _, q in anchors} or (num == n):
+                    return cand
+        if succ:
+            n, p = succ[0]
+            if 0 <= n - num <= 30 and 1 <= p - (n - num) <= self.n:
+                return p - (n - num)
+        return None
+
+    def neighbours(self, num: int) -> list[int]:
+        nums = sorted(self.int_map)
+        lower = [n for n in nums if n < num]
+        upper = [n for n in nums if n > num]
+        out = []
+        if lower:
+            n = lower[-1]
+            if num - n <= 30:
+                out.append(self.int_map[n] + (num - n))
+        if upper:
+            n = upper[0]
+            if n - num <= 30:
+                out.append(self.int_map[n] - (n - num))
+        return out
+
+
+def significant_tokens(title: str) -> list[str]:
+    words = heading_key(title).split()
+    sig = [w for w in words if w not in STOP and len(w) >= 2]
+    return sig or words
+
+
+def match_score(row: TocRow, info: PageInfo) -> float:
+    if (m := re.match(r"(?i)^appendix\s+([A-Z])\b", row.title)):
+        letter = m[1]
+        if not re.search(rf"(?i)\bappendix\s+{letter}\b", info.text):
+            return 0.0
+    ident_hit = False
+    if row.ident:
+        ident = re.escape(row.ident)
+        if re.search(rf"(?<![\d.]){ident}(?!\d)(?!\.\d)", info.text):
+            ident_hit = True
+    tokens = significant_tokens(row.title)
+    if not tokens:
+        return 3.0 if ident_hit else 0.0
+    matched = 0.0
+    for tok in tokens:
+        if tok in info.words or (len(tok) >= 4 and tok in info.compact):
+            matched += 1.0
+        elif len(tok) >= 4:
+            best = 0.0
+            for w in info.words:
+                if abs(len(w) - len(tok)) <= 2 and (
+                    w[:1] == tok[:1] or w[-2:] == tok[-2:] or len(tok) <= 4
+                ):
+                    best = max(best, SequenceMatcher(None, tok, w).ratio())
+            if best >= (0.80 if len(tok) <= 5 else 0.84):
+                matched += 1.0
+    coverage = matched / len(tokens)
+    if ident_hit:
+        return coverage + 1.5
+    return coverage
+
+
+def accept_score(row: TocRow, score: float) -> bool:
+    tokens = significant_tokens(row.title)
+    if row.ident and score >= 1.5 + 0.45 * max(1, len(tokens)):
+        return True
+    if len(tokens) <= 1:
+        return score >= 0.99
+    return score >= 0.65
+
+
+def verify_on_page(row: TocRow, page: int, index: PageIndex) -> bool:
+    info = index.pages.get(page)
+    if info is None:
+        return False
+    return accept_score(row, match_score(row, info))
+
+
+def search_page(
+    row: TocRow,
+    candidates: list[int],
+    index: PageIndex,
+    radius: int = 2,
+    exclude: set[int] | None = None,
+):
+    exclude = exclude or set()
+    tried = set()
+    best: list[tuple[float, int]] = []
+    for p in candidates:
+        for q in range(max(1, p - radius), min(index.n, p + radius) + 1):
+            if q in tried or q in exclude:
+                continue
+            tried.add(q)
+            info = index.pages.get(q)
+            if info is None:
+                continue
+            score = match_score(row, info)
+            if accept_score(row, score):
+                best.append((score, q))
+    if not best:
+        return None
+    top = max(s for s, _ in best)
+    pages = sorted({q for s, q in best if s >= top - 1e-6})
+    if len(pages) == 1:
+        return pages[0]
+    # multiple pages with same heading (e.g. continuation): prefer nearest to candidates
+    for p in candidates:
+        for q in pages:
+            if abs(q - p) <= radius:
+                return q
+    return None
+
+
+def _row_joined_text(row: list[Tok], target_words: set[str] | None = None) -> str:
+    """Join OCR spans on a row, repairing split words that are evidenced by
+    target title words (e.g. 'DEFINITI' + 'ONS' -> 'DEFINITIONS')."""
+    target_words = target_words or set()
+    out = ""
+    for t in sorted(row, key=lambda x: x.x0):
+        txt = t.text.strip()
+        if not txt:
+            continue
+        if not out:
+            out = txt
+            continue
+        m = re.match(r"^([A-Za-z]+)(.*)$", txt)
+        prev_m = re.search(r"([A-Za-z]+)$", out)
+        if m and prev_m:
+            combined = (prev_m[1] + m[1]).lower()
+            if combined in target_words and prev_m[1].lower() not in target_words:
+                out = out[: prev_m.start(1)] + prev_m[1] + m[1] + m[2]
+                continue
+        out += " " + txt
+    return WS.sub(" ", out).strip()
+
+
+def refine_title_from_page(row: TocRow, page: int, index: PageIndex) -> str | None:
+    """Clean OCR-split TOC titles using the matching body heading on the
+    resolved destination page (only when the evidence is a close match)."""
+    info = index.pages.get(page)
+    if info is None or not row.title:
+        return None
+    # Only clean titles that show OCR fragmentation evidence: all-caps OCR
+    # text, stray one-letter tokens ("U ser") or spaced hyphens.
+    words0 = row.title.split()
+    letters0 = [c for c in row.title if c.isalpha()]
+    all_caps = bool(letters0) and sum(c.isupper() for c in letters0) / len(letters0) >= 0.85
+    fragmented = (
+        all_caps
+        or any(len(w.strip(",.;:()")) == 1 for w in words0)
+        or " - " in row.title
+    )
+    if not fragmented:
+        return None
+    target_key = heading_key(row.title)
+    if not target_key:
+        return None
+    target_words = target_key.split()
+    toks = [t for v in info.views for t in v.toks if 0.05 <= t.y <= 0.55]
+    best = None
+    target_set = set(target_words)
+    for grp in cluster_rows(toks, tol=0.0045):
+        text = _row_joined_text(grp, target_set)
+        if not (3 <= len(text) <= 130):
+            continue
+        text = re.sub(r"^\d{1,2}(?:\.\d{1,3})*[.)]?\s+", "", text)
+        cand_key = heading_key(text)
+        if not cand_key:
+            continue
+        cand_words = cand_key.split()
+        if abs(len(cand_words) - len(target_words)) > 1:
+            continue
+        ratio = SequenceMatcher(None, target_key.replace(" ", ""), cand_key.replace(" ", "")).ratio()
+        if ratio >= 0.9:
+            cleaned = clean_title(text)
+            # Do not downgrade title case to an uppercase body heading unless
+            # the source TOC title itself is uppercase OCR text.
+            cand_letters = [c for c in cleaned if c.isalpha()]
+            cand_caps = bool(cand_letters) and sum(c.isupper() for c in cand_letters) / len(cand_letters) >= 0.9
+            if cand_caps and not all_caps:
+                continue
+            if cleaned and len(cleaned) <= len(row.title) + 8:
+                if best is None or ratio > best[0]:
+                    best = (ratio, cleaned)
+    return best[1] if best else None
+
+
+def resolve_rows(rows: list[TocRow], index: PageIndex, toc_pages: set[int]) -> list[tuple[TocRow, int]]:
+    resolved: list[tuple[TocRow, int]] = []
+    last_int: dict[int, tuple[str, int]] = {}  # source page -> (ident, folio)
+    for row in rows:
+        if not row.title:
+            continue
+        dest = None
+        # A printed page number that jumps backwards in TOC sequence (while
+        # the identifier still descends from the previous row) is likely an
+        # OCR truncation such as 45 -> 4.
+        suspicious = False
+        if row.folio and row.folio[0] == "int":
+            prev = last_int.get(row.source)
+            if (
+                prev
+                and row.ident
+                and prev[0]
+                and row.ident != prev[0]
+                and (
+                    row.ident.rsplit(".", 1)[0] == canonical_ident(prev[0])
+                    or canonical_ident(prev[0]).startswith(row.ident + ".")
+                )
+                and row.folio[1] < prev[1] - 3
+            ):
+                suspicious = True
+        if row.folio and row.folio[0] == "composite":
+            _kind, prefix, num = row.folio
+            ident_prefix = row.ident.split(".")[0] if row.ident and "." in row.ident else None
+            if ident_prefix and ident_prefix != prefix and prefix.isdigit():
+                # OCR paired the row with the wrong chapter's folio
+                pass
+            else:
+                p = index.find_composite(prefix, num)
+                if p is not None and p not in toc_pages:
+                    if verify_on_page(row, p, index):
+                        dest = p
+                    else:
+                        cands = [p] + index.comp_pages.get(prefix, [])
+                        dest = search_page(row, cands, index, radius=2, exclude=toc_pages)
+            if dest is None and ident_prefix and prefix.isdigit():
+                # fall back to searching inside the identifier's chapter
+                chapter_pages = index.comp_pages.get(ident_prefix, [])
+                if chapter_pages:
+                    lo, hi = min(chapter_pages), max(chapter_pages)
+                    hits = []
+                    for q in range(lo - 1, hi + 3):
+                        if q in toc_pages or q > index.n:
+                            continue
+                        info = index.pages.get(q)
+                        if info is None:
+                            continue
+                        s = match_score(row, info)
+                        if accept_score(row, s):
+                            hits.append((s, q))
+                    if hits:
+                        top = max(s for s, _ in hits)
+                        top_pages = sorted({q for s, q in hits if s >= top - 1e-6})
+                        if len(top_pages) == 1:
+                            dest = top_pages[0]
+        elif row.folio and row.folio[0] == "int":
+            num = row.folio[1]
+            if suspicious:
+                prev = last_int[row.source]
+                # expected printed page is at least the previous sibling's page
+                expected_num = prev[1]
+                primary = index.int_map.get(expected_num)
+                cands = []
+                if primary is not None:
+                    cands.append(primary)
+                cands.extend(index.neighbours(expected_num))
+                cands = [c for c in dict.fromkeys(cands) if 1 <= c <= index.n and c not in toc_pages]
+                if cands:
+                    dest = search_page(row, cands, index, radius=3, exclude=toc_pages)
+            else:
+                primary = index.int_map.get(num)
+                if primary in toc_pages:
+                    primary = None
+                cands = []
+                if primary is not None:
+                    cands.append(primary)
+                cands.extend(index.neighbours(num))
+                if primary is not None and verify_on_page(row, primary, index):
+                    dest = primary
+                else:
+                    cands = [c for c in dict.fromkeys(cands) if 1 <= c <= index.n and c not in toc_pages]
+                    if cands:
+                        # search around exact anchor or interpolation
+                        dest = search_page(row, cands, index, radius=3, exclude=toc_pages)
+        if dest is None:
+            # rows without usable folio: only accept a unique strong hit in body
+            if row.ident and row.folio is None:
+                hits = []
+                for q in range(1, index.n + 1):
+                    if q in toc_pages:
+                        continue
+                    info = index.pages.get(q)
+                    if info is None or not info.text:
+                        continue
+                    s = match_score(row, info)
+                    if s >= 1.5 + 0.65 * max(1, len(significant_tokens(row.title))):
+                        hits.append((s, q))
+                if hits:
+                    top = max(s for s, _ in hits)
+                    pages = sorted({q for s, q in hits if s >= top - 1e-6})
+                    if len(pages) == 1:
+                        dest = pages[0]
+        if dest is not None and dest not in toc_pages:
+            refined = refine_title_from_page(row, dest, index)
+            if refined:
+                row.title = refined
+            resolved.append((row, dest))
+        if row.folio and row.folio[0] == "int" and not suspicious:
+            last_int[row.source] = (row.ident, row.folio[1])
+    return resolved
+
+
+def canonical_ident(ident: str) -> str:
+    return ident[:-2] if ident.endswith(".0") else ident
+
+
+def display_title(row: TocRow) -> str:
+    title = clean_title(row.title)
+    if not row.ident:
+        return title
+    if re.match(rf"^{re.escape(row.ident)}(?:[.)]|\s|$)", title):
+        return title
+    sep = ". " if "." not in row.ident else " "
+    return f"{row.ident}{sep}{title}"
+
+
+def build_outline(
+    resolved: list[tuple[TocRow, int]],
+    *,
+    add_cover: bool = True,
+    include_toc_anchors: bool = True,
+    toc_pages: list[int] | None = None,
+) -> list[list]:
+    """Turn resolved TOC rows into a valid hierarchical outline."""
+    if not resolved:
+        return []
+    # dedupe by canonical ident (keep first) or by title+dest
+    items = []
+    seen = set()
+    for order, (row, dest) in enumerate(resolved):
+        ident = canonical_ident(row.ident) if row.ident else ""
+        key = ("id", ident) if ident else ("t", heading_key(row.title), dest)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append((order, row, dest, ident))
+    # map canonical ident -> item index, compute ancestor depth
+    by_ident = {ident: i for i, (_o, _r, _d, ident) in enumerate(items) if ident}
+    depths: dict[int, int] = {}
+
+    def parent_idents(ident: str):
+        cur = ident
+        while "." in cur:
+            cur = cur.rsplit(".", 1)[0]
+            yield cur
+
+    for i, (_order, row, _dest, ident) in enumerate(items):
+        depth = 1
+        if ident:
+            for anc in parent_idents(ident):
+                j = by_ident.get(anc) or by_ident.get(canonical_ident(anc))
+                if j is not None and j < i:
+                    depth = depths.get(j, 1) + 1
+                    break
+            else:
+                if "." in ident:
+                    depth = min(ident.count(".") + 1, 4)
+        depths[i] = depth
+    rows = []
+    for i, (order, row, dest, _ident) in enumerate(items):
+        title = display_title(row)
+        if not title:
+            continue
+        rows.append((dest, order, depths[i], title))
+    rows.sort(key=lambda x: (x[0], x[1]))
+    out = []
+    if add_cover and rows and rows[0][0] > 1:
+        out.append([1, "Cover", 1])
+    if include_toc_anchors and toc_pages:
+        pass
+    prev = 0
+    for _dest, _order, depth, title in rows:
+        level = max(1, min(depth, prev + 1))
+        if not out:
+            level = 1
+        elif level > out[-1][0] + 1:
+            level = out[-1][0] + 1
+        if any(d == _dest and heading_key(t) == heading_key(title) for _, t, d in out):
+            continue
+        out.append([level, title, _dest])
+        prev = level
+    return out
+
+
+# ---------------------------------------------------------------------------
+# title formatting helpers
+# ---------------------------------------------------------------------------
+SMALL_WORDS = {"and", "or", "of", "the", "for", "to", "in", "on", "with", "a", "an", "from", "by"}
+KEEP_UPPER = {"WABCO", "NYCTA", "G.E.", "GE", "A1", "A", "I", "II", "III", "IV", "V", "VI", "VII", "VIII"}
+
+
+def smart_title(text: str) -> str:
+    text = clean_title(text)
+    text = re.sub(r"^[*•●▪\-\s]+", "", text)
+    words = text.split()
+    out = []
+    for i, word in enumerate(words):
+        low = word.lower()
+        core = word.strip(",.;:()")
+        first = i == 0
+        last = i == len(words) - 1
+        if core.lower() in SMALL_WORDS and not first and not last and not re.fullmatch(r"[A-Z]\.", core):
+            rendered = low
+        elif re.search(r"\d", word) or core.upper() in KEEP_UPPER or re.fullmatch(r"[A-Z]\.(?:[A-Z]\.)*", word):
+            rendered = word.upper() if word.isupper() else word
+        elif word.isupper():
+            parts = re.split(r"([-/])", word)
+            rendered_parts = []
+            sub_i = 0
+            for p in parts:
+                if p in {"-", "/"}:
+                    rendered_parts.append(p)
+                    continue
+                if sub_i > 0 and p.lower() in SMALL_WORDS and len(p) > 1:
+                    rendered_parts.append(p.lower())
+                else:
+                    rendered_parts.append(p.lower().capitalize())
+                sub_i += 1
+            rendered = "".join(rendered_parts)
+        else:
+            rendered = word
+        out.append(rendered)
+    result = " ".join(out)
+    result = re.sub(r"\s*-\s*", "-", result)
+    result = re.sub(r"\s+", " ", result).strip()
+    return result
+
+
+def fix_upper_ocr(text: str) -> str:
+    text = WS.sub(" ", text).strip()
+    # OCR reads roman III as Ill / I11 etc. in PART / SECTION headers
+    text = re.sub(
+        r"\b(PART|SECTION|CHAPTER|APPENDIX)\s+([Il1|]{1,4})\b",
+        lambda m: f"{m[1]} {m[2].replace('l', 'I').replace('1', 'I').replace('|', 'I')}",
+        text,
+    )
+    # join a one-letter OCR fragment embedded in an ALL-CAPS word ("INTROD U CTION")
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(
+            r"\b([A-Z]{2,})\s+([A-Z])\s+([A-Z]{2,})\b",
+            lambda m: m[1] + m[2] + m[3],
+            text,
+        )
+    # normalise spacing only around the PART / APPENDIX separator hyphen;
+    # keep internal hyphens such as "A-LINE" intact
+    text = re.sub(r"\b(PART|APPENDIX)\s+([IVX0-9A-Z]+)\s*[-–]\s*", r"\1 \2 - ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# overhaul process manual (chapters + sub-procedure sections)
+# ---------------------------------------------------------------------------
+def overhaul_process_outline(records, features, views) -> list | None:
+    n = len(records)
+    top_texts = []
+    for pviews in views:
+        rows = []
+        for view in pviews:
+            rows.extend(cluster_rows([t for t in view.toks if t.y < 0.176], tol=0.012))
+        rows.sort(key=lambda r: sum(t.y for t in r) / len(r))
+        txt = " | ".join(row_text(r) for r in rows[:8])
+        top_texts.append(txt)
+    pg_pages = sum(1 for t in top_texts if re.search(r"(?i)\bPG[.\s]*\d+\s*(?:OF|OF\s*)\s*\d+", t))
+    page_upper = []
+    for pviews in views:
+        page_upper.append(" ".join(t.text for v in pviews for t in v.toks if t.y < 0.45).upper())
+    idx_pages = [p for p, t in enumerate(page_upper, 1) if re.search(r"SUB[\s-]*PROCEDURE\s+INDEX", t)]
+    if pg_pages < 20 or len(idx_pages) < 3:
+        return None
+
+    def parse_chap_sect(txt: str):
+        chap = None
+        m = re.search(r"(?i)\bCHAPT(?:ER)?\.?\s*([0-9Il]{1,2})\b", txt)
+        if m:
+            digits = m[1].replace("I", "1").replace("l", "1")
+            if digits.isdigit():
+                chap = int(digits)
+        pg = None
+        m = re.search(r"(?i)\bPG[.\s]*([0-9Il]{1,3})\s*(?:OF|OF\s*)\s*([0-9]{1,3})", txt)
+        if m:
+            num = m[1].replace("I", "1").replace("l", "1")
+            if num.isdigit():
+                pg = int(num)
+        if pg is None:
+            m = re.search(r"(?i)\bPG[.\s]*([0-9Il]{1,3})\b", txt)
+            if m:
+                num = m[1].replace("I", "1").replace("l", "1")
+                if num.isdigit():
+                    pg = int(num)
+        if pg is None:
+            m = re.search(r"(?i)\bPG[.\s]*([ivx]{1,4})\b", txt)
+            if m:
+                roman_vals = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6}
+                pg = roman_vals.get(m[1].lower())
+        sect = None
+        m = re.search(r"(?i)\bSECT\.?\s*([IVX]+)\b", txt)
+        if m:
+            sect = m[1].upper()
+        return chap, pg, sect
+
+    page_info = {}
+    chap_pages: dict[int, list[int]] = defaultdict(list)
+    for p, txt in enumerate(top_texts, 1):
+        chap, pg, sect = parse_chap_sect(txt)
+        info = {"chap": chap, "pg": pg, "sect": sect, "sub_index": p in idx_pages,
+                "subject": "", "for": ""}
+        # subject / "FOR WABCO ... PORTION" lines near top / index title
+        page_toks = [t.text for t in sorted(
+            (t for v in views[p - 1] for t in v.toks if t.y < 0.35),
+            key=lambda t: (round(t.y, 2), t.x0),
+        )]
+        joined = " ".join(page_toks)
+        m_subj = re.search(r"(?i)SUBJECT\s*:\s*([A-Za-z0-9 ,.&/()\-]{4,80})", joined)
+        if m_subj:
+            info["subject"] = clean_title(m_subj[1])
+        if info["sub_index"]:
+            m_for = re.search(
+                r"\b(?:FOR\s+)?(WABCO\s+[A-Z0-9 ,.&/()\-]{2,50}?PORTION)\b",
+                joined.upper(),
+            )
+            if m_for:
+                info["for"] = clean_title(m_for[1])
+        page_info[p] = info
+        if chap is not None and (pg is not None or info["sub_index"]):
+            chap_pages[chap].append(p)
+
+    # TOC chapter titles from front table of contents page(s)
+    toc_titles: dict[int, str] = {}
+    toc_pages = []
+    for p in range(1, min(n, 12) + 1):
+        txt = " ".join(t.text for v in views[p - 1] for t in v.toks)
+        if "TABLE OF CONTENTS" in heading_key(txt).upper() and "CHAPTERS" in heading_key(txt).upper():
+            toc_pages.append(p)
+    for p in toc_pages:
+        for view in views[p - 1]:
+            toks = [t for t in view.toks if 0.18 <= t.y <= 0.86 and t.x0 < 0.95]
+            num_items = []
+            title_items = []
+            for t in toks:
+                txt = t.text.strip()
+                m = re.fullmatch(r"(\d{1,2})\s*[.。]\s*(.*)", txt)
+                if m and t.x0 < 0.30:
+                    rest = clean_title(m[2])
+                    if rest:
+                        # inline number + title e.g. "3. * 1-A INSHOT VALVE"
+                        num_items.append((t.y, t.x0, int(m[1]), re.sub(r"^[*\s]+", "", rest), True))
+                    else:
+                        num_items.append((t.y, t.x0, int(m[1]), "", False))
+                    continue
+                if t.x0 < 0.30 and re.fullmatch(r"\d{1,2}", txt) and t.x0 > 0.20:
+                    # bare chapter number in left margin (only when on same row as title handled below)
+                    pass
+                if t.x0 >= 0.30 and len(txt) >= 4 and re.search(r"[A-Za-z]{3}", txt) and t.y > 0.23:
+                    key = heading_key(txt)
+                    if key in {"chapters", "vol i", "vol ii", "vol iii", "a1 operating unit"}:
+                        continue
+                    if re.search(r"(?i)\b(chapter|volume|appendix)\b", txt):
+                        continue
+                    title_items.append((t.y, t.x0, clean_title(txt)))
+            # standalone bare number lines like "2." are sometimes separate lines
+            for t in toks:
+                txt = t.text.strip()
+                if re.fullmatch(r"\d{1,2}\s*[.。]", txt) and t.x0 < 0.30:
+                    if not any(abs(y - t.y) < 1e-6 and n0 == int(txt.rstrip(".。 ")) for y, _, n0, _, _ in num_items):
+                        num_items.append((t.y, t.x0, int(txt.rstrip(".。 ")), "", False))
+            # pair bare numbers with nearest unpaired title row
+            used_titles = set()
+            rows = []
+            for y, x0, num, rest, inline in sorted(num_items):
+                if inline:
+                    rows.append((y, num, rest))
+                    continue
+                best = None
+                for j, (ty, tx, tt) in enumerate(title_items):
+                    if j in used_titles:
+                        continue
+                    if abs(ty - y) <= 0.04:
+                        d = abs(ty - y)
+                        if best is None or d < best[0]:
+                            best = (d, j, tt)
+                if best:
+                    used_titles.add(best[1])
+                    rows.append((min(y, title_items[best[1]][0]), num, best[2]))
+            # unpaired title rows (chapter numbers missing in OCR)
+            for j, (ty, tx, tt) in enumerate(title_items):
+                if j not in used_titles:
+                    rows.append((ty, None, tt))
+            # assign missing numbers in order
+            rows.sort()
+            prev = 0
+            for y, num, title in rows:
+                if num is None:
+                    num = prev + 1
+                if num > prev:
+                    toc_titles.setdefault(num, title)
+                    prev = num
+    # detect appendices from TOC and body
+    toc_appendix: dict[str, str] = {}
+    for p in toc_pages:
+        for view in views[p - 1]:
+            for row in cluster_rows(view.toks):
+                txt = row_text(row)
+                m = re.match(r"(?i)^APPENDIX\s+([A-Z])\b[\s:\-–]*(.+)$", txt)
+                if m:
+                    toc_appendix[m[1].upper()] = clean_title(m[2])
+    appendix_pages = {}
+    for p, txt in enumerate(top_texts, 1):
+        m = re.search(r"(?i)\bAPPENDIX\s+([A-Z])\b", txt)
+        if m:
+            letter = m[1].upper()
+            pg = page_info[p]["pg"]
+            # first page of the appendix (PG. 1) or first occurrence
+            if letter not in appendix_pages or pg == 1:
+                appendix_pages[letter] = p
+
+    def spaced_index_title(ch: int) -> str:
+        for p in chap_pages.get(ch, []):
+            info = page_info[p]
+            if info["sub_index"]:
+                text = info["for"] or info["subject"]
+                text = re.sub(r"(?i)^WABCO\s+", "", text)
+                text = re.sub(r"(?i)\s+PORTION$", "", text).strip()
+                if " " in text:
+                    return text
+        return ""
+
+    def chapter_title(ch: int) -> str:
+        raw = toc_titles.get(ch, "")
+        raw = re.sub(r",\s+", " ", raw).strip() if raw else ""
+        if raw and " " not in raw and len(raw) > 9:
+            spaced = spaced_index_title(ch)
+            if spaced:
+                raw = spaced
+        if raw:
+            return smart_title(raw)
+        fallback = spaced_index_title(ch)
+        if not fallback:
+            fallback = next(
+                (page_info[p]["subject"] for p in chap_pages.get(ch, []) if page_info[p]["subject"]),
+                "",
+            )
+            fallback = re.sub(r"(?i)^WABCO\s+", "", fallback).strip()
+            fallback = re.sub(r"(?i)\s+PORTION$", "", fallback).strip()
+        return smart_title(fallback) if fallback else f"Chapter {ch}"
+
+    def parse_sub_sections(ip: int, ch: int):
+        view = views[ip - 1][0]
+        toks = [t for t in view.toks if 0.22 <= t.y <= 0.82]
+        anchors = []
+        for t in toks:
+            m = re.fullmatch(r"([IVX]{1,4})\s*\.?", t.text.strip())
+            if m and t.x0 < 0.36 and t.y > 0.28:
+                anchors.append((t.y, t.x0, m[1]))
+        anchors.sort()
+        # keep first valid row per roman numeral
+        seen_roman = set()
+        dedup = []
+        for y, x0, r in anchors:
+            if r in seen_roman:
+                continue
+            seen_roman.add(r)
+            dedup.append((y, x0, r))
+        anchors = dedup
+        out = []
+        for i, (y, x0, roman) in enumerate(anchors):
+            next_y = anchors[i + 1][0] if i + 1 < len(anchors) else y + 0.10
+            band = [t for t in toks if y - 0.015 <= t.y < next_y - 0.012 and t not in []]
+            # exclude tokens left of / at the roman column
+            band = [t for t in band if t.x0 > x0 + 0.03]
+            page_toks = [t for t in band if t.x0 > 0.70 and re.fullmatch(r"\d{1,3}", t.text.strip())]
+            title_toks = [t for t in band if t.x0 <= 0.72 and re.search(r"[A-Za-z]{2}", t.text) and not is_dots(t.text)]
+            # dedupe tokens horizontally repeated (OHR?)
+            title = clean_title(" ".join(t.text for t in sorted(title_toks, key=lambda t: (round(t.y, 2), t.x0))))
+            title = re.sub(r"(?i)^(?:for\s+)?wabco\s+", "", title)
+            if not title:
+                continue
+            sec_page = int(page_toks[0].text.strip()) if page_toks else None
+            target = None
+            if sec_page is not None and (pg2 := page_info[ip]["pg"]):
+                target = ip + (sec_page - pg2)
+                if not (ip < target <= n):
+                    target = None
+            # verify target is within chapter pages and section header / roman matches
+            chapter_set = set(chap_pages.get(ch, []))
+            if target is not None and chapter_set and target not in chapter_set:
+                # try nearby page inside chapter
+                near = [q for q in chapter_set if abs(q - target) <= 2]
+                target = near[0] if len(near) == 1 else None
+            if target is not None and sec_page is not None:
+                tinfo = page_info.get(target, {})
+                if tinfo.get("sect") and tinfo["sect"] != roman:
+                    # search chapter pages with matching roman near expectation
+                    opts = [q for q in chapter_set if page_info.get(q, {}).get("sect") == roman]
+                    target = min(opts, key=lambda q: abs(q - target)) if opts else target
+            if target is None:
+                opts = [q for q in chapter_set if q > ip and page_info.get(q, {}).get("sect") == roman]
+                target = opts[0] if opts else None
+            if target is not None:
+                out.append((roman, title, target))
+        return out
+
+    chapters = sorted(ch for ch in chap_pages if chap_pages[ch])
+    if not chapters:
+        return None
+    outline: list[list] = []
+    # front matter
+    front_rows = []
+    first_chapter_page = min(min(chap_pages[ch]) for ch in chapters)
+    for p in range(1, min(first_chapter_page, n + 1)):
+        txt_all = " ".join(t.text for v in views[p - 1] for t in v.toks)
+        key = heading_key(txt_all)
+        if "release notice" in key and ("document release notice" in key or "release notice" in key):
+            chap_m = re.search(r"(?i)\bCHAPTER\s+(\d{1,2})\b", txt_all)
+            label = f"Release Notice - Chapter {chap_m[1]}" if chap_m else "Release Notice - Original Issue"
+            front_rows.append([2, label, p])
+        elif "table of contents" in key or p in toc_pages:
+            if re.search(r"(?i)\bVOL\.?\s*I{2,3}\b", txt_all):
+                vol = "Volumes II and III"
+            else:
+                vol = "Volume I"
+            if not any(row[2] == p and "Contents" in row[1] for row in front_rows):
+                front_rows.append([2, f"Contents - {vol}", p])
+        elif p == 1 and (not front_rows or features[0].get("kind") == "cover"):
+            front_rows.append([2, "Cover", p])
+    if front_rows and not any(row[1] == "Cover" for row in front_rows):
+        front_rows.append([2, "Cover", 1])
+    if front_rows:
+        first = min(r[2] for r in front_rows)
+        outline.append([1, "Front Matter", first])
+        outline.extend(sorted(front_rows, key=lambda r: r[2]))
+    # chapters & sections
+    chapter_start: dict[int, int] = {}
+    chapter_idx: dict[int, int | None] = {}
+    for ch in chapters:
+        pages = sorted(chap_pages[ch])
+        idx = next((p for p in pages if page_info[p]["sub_index"]), None)
+        pg1 = [p for p in pages if page_info[p]["pg"] == 1]
+        start = pg1[0] if pg1 else pages[0]
+        if idx is not None and idx - 1 >= 1 and page_info.get(idx - 1, {}).get("pg") == 1:
+            prev_chap = page_info[idx - 1].get("chap")
+            if prev_chap in (None, ch):
+                start = min(start, idx - 1)
+        chapter_start[ch] = start
+        chapter_idx[ch] = idx
+    # fill chapter page ranges (pages whose header OCR lost the chapter number)
+    sorted_chapters = sorted(chapters, key=lambda c: chapter_start[c])
+    appendix_first_page = min(appendix_pages.values()) if appendix_pages else n + 1
+    for i, ch in enumerate(sorted_chapters):
+        end = chapter_start[sorted_chapters[i + 1]] if i + 1 < len(sorted_chapters) else appendix_first_page
+        for p in range(chapter_start[ch], end):
+            if p not in chap_pages[ch]:
+                chap_pages[ch].append(p)
+        chap_pages[ch].sort()
+    for ch in chapters:
+        start = chapter_start[ch]
+        idx = chapter_idx[ch]
+        outline.append([1, f"Chapter {ch} - {chapter_title(ch)}", start])
+        if idx is not None:
+            seen_sections = set()
+            for _roman, title, target in parse_sub_sections(idx, ch):
+                tkey = heading_key(title)
+                if tkey in seen_sections and target == idx:
+                    continue
+                seen_sections.add(tkey)
+                outline.append([2, smart_title(title), target])
+    for letter, p in sorted(appendix_pages.items(), key=lambda kv: kv[1]):
+        title = toc_appendix.get(letter) or page_info[p]["subject"] or ""
+        title = re.sub(r"(?i)\bPROCEEDURE\b", "PROCEDURE", smart_title(title))
+        label = f"Appendix {letter}" + (f" - {title}" if title else "")
+        outline.append([1, label, p])
+    # dedupe/sort by page while preserving hierarchy
+    outline.sort(key=lambda r: (r[2], 0 if r[0] == 1 else 1))
+    # validity pass
+    fixed = []
+    for lvl, title, page in outline:
+        if fixed and lvl > fixed[-1][0] + 1:
+            lvl = fixed[-1][0] + 1
+        if not fixed:
+            lvl = 1
+        if any(abs(d - page) == 0 and heading_key(t) == heading_key(title) for _, t, d in fixed):
+            continue
+        fixed.append([lvl, title, page])
+    return fixed if len(fixed) >= 10 else None
+
+
+# ---------------------------------------------------------------------------
+# section index + "Section <roman> Page 1" running headers
+# ---------------------------------------------------------------------------
+def section_index_outline(records, features, views) -> list | None:
+    n = len(records)
+    section_index: dict[str, str] = {}
+    index_pages = []
+    contents_pages = []
+    for p in range(1, min(n, 15) + 1):
+        for view in views[p - 1]:
+            rows = cluster_rows(view.toks, tol=0.008)
+            found = {}
+            row_ys = [sum(t.y for t in r) / len(r) for r in rows]
+            for i, row in enumerate(rows):
+                txt = row_text(row)
+                m = re.match(r"(?i)^Section\s+([IVX]+)\.?\s+(.+)$", txt)
+                if m:
+                    title = clean_title(m[2])
+                    # wrapped title continuation on following row(s)
+                    j = i + 1
+                    while j < len(rows) and row_ys[j] - row_ys[j - 1] <= 0.045:
+                        nxt = row_text(rows[j])
+                        if (
+                            re.match(r"(?i)^Section\s+[IVX]+\b", nxt)
+                            or not 3 <= len(nxt) <= 70
+                            or not re.search(r"[A-Za-z]{3}", nxt)
+                            or re.search(r"\d{3,}", nxt)
+                        ):
+                            break
+                        if title and title[-1] not in ".,;:" and len(title) < 70:
+                            title = clean_title(title + " " + nxt)
+                            j += 1
+                        else:
+                            break
+                    if len(title) >= 4 and not re.search(r"(?i)\bPage\b", title):
+                        found[m[1].upper()] = title
+            if len(found) >= 2:
+                section_index.update(found)
+                index_pages.append(p)
+        if p not in index_pages:
+            all_txt = " ".join(t.text for v in views[p - 1] for t in v.toks)
+            if "CONTENTS" in heading_key(all_txt).upper() and len(heading_key(all_txt)) < 400:
+                contents_pages.append(p)
+    # also mechanical-section contents page deeper in the book (contains Section <roman> title)
+    extra_contents = []
+    for p in range(16, n + 1):
+        for view in views[p - 1]:
+            rows = cluster_rows(view.toks, tol=0.008)
+            txt_rows = [row_text(row) for row in rows]
+            joined = " ".join(txt_rows[:25])
+            if re.search(r"(?i)\bCONTENTS\b", joined) and re.search(r"(?i)\bSection\s+[IVX]+\b", joined):
+                # only if page is mostly a section opening/contents, not body
+                total_toks = sum(len(v.toks) for v in views[p - 1])
+                if total_toks <= 60:
+                    if p not in extra_contents:
+                        extra_contents.append(p)
+                    row_ys = [sum(t.y for t in r) / len(r) for r in rows]
+                    for i, txt in enumerate(txt_rows):
+                        m = re.search(r"(?i)\bSection\s+([IVX]+)\.?\s+([A-Za-z].*)", txt)
+                        if not m:
+                            continue
+                        title = clean_title(m[2])
+                        j = i + 1
+                        while j < len(rows) and row_ys[j] - row_ys[j - 1] <= 0.045:
+                            nxt = txt_rows[j]
+                            if (
+                                re.match(r"(?i)^Section\s+[IVX]+\b", nxt)
+                                or not 3 <= len(nxt) <= 70
+                                or not re.search(r"[A-Za-z]{3}", nxt)
+                                or re.search(r"\d{3,}", nxt)
+                            ):
+                                break
+                            if title and len(title) < 70:
+                                title = clean_title(title + " " + nxt)
+                                j += 1
+                            else:
+                                break
+                        section_index.setdefault(m[1].upper(), title)
+    if len(section_index) < 3 or not index_pages:
+        return None
+    # locate first page of each section via running header
+    dests: dict[str, int] = {}
+    first_seen: dict[str, int] = {}
+    for p in range(max(index_pages) + 1, n + 1):
+        top = " ".join(t.text for v in views[p - 1] for t in v.toks if t.y < 0.10)
+        m = re.search(r"(?i)\bSection\s*\.?\s*([IVX]+)\b", top)
+        if not m:
+            continue
+        roman = m[1].upper()
+        first_seen.setdefault(roman, p)
+        if roman not in dests and re.search(r"(?i)\bPage\s*[1lI]\b", top):
+            dests[roman] = p
+    for roman, p in first_seen.items():
+        dests.setdefault(roman, p)
+    if len(dests) < 3:
+        return None
+    outline = []
+    if features and features[0].get("kind") == "cover":
+        outline.append([1, "Cover", 1])
+    first_index = min(index_pages)
+    outline.append([1, "Index", first_index])
+    for p in extra_contents:
+        outline.append([1, "Contents (Mechanical Section)", p])
+    roman_order = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
+    for roman, p in sorted(dests.items(), key=lambda kv: (kv[1], roman_order.get(kv[0], 99))):
+        title = section_index.get(roman, "")
+        label = smart_title(title) if title else f"Section {roman}"
+        outline.append([1, label, p])
+    outline.sort(key=lambda r: r[2])
+    return outline if len(outline) >= 4 else None
+
+
+# ---------------------------------------------------------------------------
+# major structural headings (PART / APPENDIX / EXECUTIVE SUMMARY)
+# ---------------------------------------------------------------------------
+MAJOR_HEAD = re.compile(
+    r"^(PART\b|APPENDIX\b|EXECUTIVE SUMMARY\b|ABBREVIATIONS?\b|REFERENCES\b|"
+    r"ACKNOWLEDGEMENTS?\b|PREFACE\b|GLOSSARY\b|APPENDICES\b|INDEX\b)"
+)
+
+
+def merged_view_rows(view: View, y_max: float = 0.96, tol: float = 0.0038):
+    rows = []
+    for grp in cluster_rows([t for t in view.toks if t.y <= y_max], tol=tol):
+        txt = WS.sub(" ", " ".join(t.text for t in grp)).strip()
+        y = sum(t.y for t in grp) / len(grp)
+        rows.append((y, min(t.x0 for t in grp), max(t.x1 for t in grp), txt))
+    return rows
+
+
+def major_heading_outline(records, features, views) -> list | None:
+    n = len(records)
+    groups: list[tuple[int, float, float, float, str]] = []
+    for p in range(2, n + 1):
+        for view in views[p - 1]:
+            rows = merged_view_rows(view, y_max=0.22)
+            i = 0
+            while i < len(rows):
+                y, x0, x1, txt = rows[i]
+                letters = [c for c in txt if c.isalpha()]
+                is_upper = bool(letters) and sum(c.isupper() for c in letters) / len(letters) >= 0.85
+                if not (is_upper and y < 0.15 and 5 <= len(txt) <= 95):
+                    i += 1
+                    continue
+                if (m_lead := re.match(r"^[I|]\s+(?=(?:PART|APPENDIX|EXECUTIVE|ABBREV|REFER|ACKNOW|PREFACE|GLOSSARY|APPENDICES|INDEX)\b)", txt)):
+                    txt = txt[m_lead.end():]
+                    x0 = min(x1 - 0.05, x0 + 0.05)
+                    rows[i] = (y, x0, x1, txt)
+                block = [(y, x0, x1, txt)]
+                j = i + 1
+                first_continues = bool(re.search(r"[-–:]\s*$|\b(?:OF|AND|THE|FOR|TO)$", txt)) or bool(
+                    re.match(r"^(?:PART|APPENDIX)\s+[IVX0-9A-Z]+\s*$", txt)
+                )
+                while j < len(rows) and first_continues and len(block) < 3:
+                    y2, x02, x12, t2 = rows[j]
+                    l2 = [c for c in t2 if c.isalpha()]
+                    up2 = bool(l2) and sum(c.isupper() for c in l2) / len(l2) >= 0.85
+                    if (
+                        up2 and y2 - block[-1][0] <= 0.045 and y2 < 0.17
+                        and not re.match(r"(?i)^(TABLE|FIGURE|FIG\b)", t2)
+                        and (abs((x02 + x12) / 2 - (x0 + x1) / 2) <= 0.35 if first_continues else False)
+                        and len(t2) >= 3
+                    ):
+                        block.append((y2, x02, x12, t2))
+                        j += 1
+                    else:
+                        break
+                combined = fix_upper_ocr(" ".join(b[3] for b in block))
+                combined = re.sub(
+                    r"^(?:[I|]\s+)+(?=(?:PART|APPENDIX|EXECUTIVE|ABBREV|REFER|ACKNOW|PREFACE|GLOSSARY|APPENDICES|INDEX)\b)",
+                    "",
+                    combined,
+                )
+                combined = re.sub(r"\s+", " ", combined).strip(" .-–")
+                if MAJOR_HEAD.match(combined):
+                    groups.append((p, y, min(b[1] for b in block), max(b[2] for b in block), combined))
+                i = j if j > i else i + 1
+    if len(groups) < 2:
+        return None
+    # ignore running headers repeated on many pages
+    key_pages = Counter(heading_key(g[4]) for g in groups)
+    groups = [g for g in groups if key_pages[heading_key(g[4])] < max(3, n // 20)]
+    if len(groups) < 2:
+        return None
+    # dedupe consecutive repeated running headings
+    seen = set()
+    outline = []
+    if features and features[0].get("kind") == "cover":
+        outline.append([1, "Cover", 1])
+    for p, y, _x0, _x1, txt in sorted(groups, key=lambda g: (g[0], g[1])):
+        key = (p, heading_key(txt))
+        if key in seen or not txt:
+            continue
+        seen.add(key)
+        # skip duplicate of previous title (e.g. repeated header on next page)
+        if outline and heading_key(outline[-1][1]) == heading_key(txt) and outline[-1][2] == p:
+            continue
+        outline.append([1, txt, p])
+    return outline if len(outline) >= 3 else None
+
+
+# ---------------------------------------------------------------------------
+# short parts catalog with spread pages
+# ---------------------------------------------------------------------------
+def spread_heading_outline(records, features, views) -> list | None:
+    n = len(records)
+    spread_pages = sum(
+        1 for rec in records
+        if (rec.get("size_pt") or [0, 0])[0] > 1.22 * (rec.get("size_pt") or [0, 1])[1]
+    )
+    if n > 20 or spread_pages < 2:
+        return None
+    outline = []
+    if features and features[0].get("kind") == "cover":
+        outline.append([1, "Cover", 1])
+    skip_words = {
+        "wabco", "ref.", "ref", "no.", "no", "pc.no.", "pc.no", "parts", "name", "req'd",
+        "req*d", "description", "approx.", "approx,", "approx", "page", "table", "figure",
+    }
+    for p in range(2, n + 1):
+        for view in views[p - 1]:
+            rows = merged_view_rows(view, y_max=0.30, tol=0.008)
+            for y, x0, x1, txt in rows:
+                if y < 0.035 or y > 0.24 or len(txt) < 8 or len(txt) > 110:
+                    continue
+                if not re.search(r"[A-Za-z]{4}", txt):
+                    continue
+                letters = [c for c in txt if c.isalpha()]
+                if sum(c.isupper() for c in letters) / max(1, len(letters)) < 0.45:
+                    continue
+                fk = heading_key(txt)
+                if not fk or fk in skip_words:
+                    continue
+                if re.match(r"(?i)^(ref\.?|no\.?|pc\.?\s*no|parts? name|description|req|approx|wabco\b)", txt):
+                    continue
+                if sum(c.isdigit() for c in txt) > len(txt) * 0.4:
+                    continue
+                if re.search(r"(?i)\b(?:spring identification tables|following table is shown)\b", txt):
+                    if "spring identification tables" in fk:
+                        pass
+                    else:
+                        continue
+                title = smart_title(txt)
+                # concise label for index page
+                if "index" in fk and len(fk) < 40:
+                    title = "Index"
+                if any(heading_key(t) == heading_key(title) for _, t, _ in outline):
+                    continue
+                outline.append([1, title, p])
+                break
+    return outline if len(outline) >= 3 else None
+
+
+# ---------------------------------------------------------------------------
+# no-TOC body headings (uppercase headings followed by prose)
+# ---------------------------------------------------------------------------
+def uppercase_body_outline(records, features, views) -> list | None:
+    n = len(records)
+    if n < 3:
+        return None
+    # repeated running header/footer keys
+    margin_keys = Counter()
+    for pviews in views:
+        page_key_set = set()
+        for view in pviews:
+            for t in view.toks:
+                if t.y < 0.075 or t.y > 0.92:
+                    page_key_set.add(heading_key(t.text))
+        margin_keys.update(page_key_set)
+        # keep raw top-level tokens (not merged) for heading detection
+    repeated_margin = {k for k, c in margin_keys.items() if c >= max(3, n // 6)}
+    page_texts = []
+    for p, pviews in enumerate(views, 1):
+        views_data = []
+        for view in pviews:
+            toks = [t for t in view.toks if 0.055 <= t.y <= 0.93]
+            data = []
+            for t in toks:
+                txt = WS.sub(" ", t.text).strip()
+                data.append((t.y, t.x0, t.x1, txt))
+            data.sort()
+            views_data.append((view, data))
+        page_texts.append(views_data)
+
+    heading_hits: dict[str, list[tuple[int, float, str, float]]] = defaultdict(list)
+
+    def is_upper_heading(txt: str) -> bool:
+        txt = txt.strip()
+        if not (5 <= len(txt) <= 82):
+            return False
+        if len(txt.split()) > 10:
+            return False
+        if not re.search(r"[A-Za-z]{3}", txt):
+            return False
+        letters = [c for c in txt if c.isalpha()]
+        if sum(c.isupper() for c in letters) / len(letters) < 0.86:
+            return False
+        if txt.endswith((":", ";", ",")):
+            return False
+        if re.match(r"(?i)^(?:fig|figure|table|plate|note|warning|caution|danger|see\b|ref\b|no\.)", txt):
+            return False
+        if re.search(r"(?i)\b(?:GEH|INSTRUCTIONS)\b", txt) and re.search(r"\d", txt):
+            return False
+        if heading_key(txt) in repeated_margin:
+            return False
+        if re.fullmatch(r"[A-Z0-9 .,'()/&\-]+", txt) is None:
+            return False
+        if sum(c.isdigit() for c in txt) > len(txt) * 0.25 and len(txt.split()) <= 2:
+            return False
+        return True
+
+    for p, views_data in enumerate(page_texts, 1):
+        for view, data in views_data:
+            for i, (y, x0, x1, txt) in enumerate(data):
+                if not is_upper_heading(txt):
+                    continue
+                # must be followed nearby by prose (mostly lowercase, reasonably long)
+                prose = False
+                for y2, x02, x12, t2 in data[i + 1 : i + 9]:
+                    if y2 - y < 0.006:
+                        continue
+                    if y2 - y > 0.11:
+                        break
+                    l2 = [c for c in t2 if c.isalpha()]
+                    if (
+                        len(t2) >= 28
+                        and l2
+                        and sum(c.islower() for c in l2) / len(l2) >= 0.52
+                        and abs(x02 - x0) <= 0.22
+                    ):
+                        prose = True
+                        break
+                if not prose:
+                    continue
+                # heading must start near a column left edge or be centered
+                if not (x0 <= 0.16 or 0.42 <= x0 <= 0.56 or 0.20 <= (x0 + x1) / 2 <= 0.80):
+                    continue
+                key = heading_key(txt)
+                if not key:
+                    continue
+                heading_hits[key].append((p, y, txt, x0))
+    # keep unique / rare headings
+    accepted = []
+    for key, hits in heading_hits.items():
+        if len(hits) > 2:
+            continue
+        p, y, txt, x0 = hits[0]
+        # skip single generic label like MAINTENANCE? keep if informative (>=2 words or len>=9)
+        if len(txt) < 9 and len(txt.split()) == 1:
+            continue
+        accepted.append((p, y, txt))
+    accepted.sort()
+    # merge wrapped uppercase headings on the same page, e.g. "Inspection,
+    # Maintenance" + "And Lubrication" or "General Description of Air Brake"
+    # + "And Safety Car Control Equipment"
+    merged: list[tuple[int, float, str]] = []
+    connectors = ("AND ", "WITH ", "OF ", "FOR ", "THE ", "TO ")
+    for p, y, txt in accepted:
+        if merged and merged[-1][0] == p and y - merged[-1][1] <= 0.045:
+            prev_txt = merged[-1][2]
+            if txt.upper().startswith(connectors) and not prev_txt.endswith((".", ";", ":")):
+                merged[-1] = (p, y, prev_txt + " " + txt)
+                continue
+            if prev_txt.upper().rstrip().endswith((" OF", " AND", " THE", " FOR", " TO")):
+                merged[-1] = (p, y, prev_txt + " " + txt)
+                continue
+        merged.append((p, y, txt))
+    accepted = merged
+    if len(accepted) < 3:
+        return None
+    outline = []
+    if features and features[0].get("kind") == "cover":
+        outline.append([1, "Cover", 1])
+    seen_pages_titles = set()
+    for p, _y, txt in accepted:
+        title = smart_title(txt)
+        key = (p, heading_key(title))
+        if key in seen_pages_titles:
+            continue
+        seen_pages_titles.add(key)
+        # avoid duplicate title on adjacent page
+        if any(heading_key(t) == heading_key(title) and abs(d - p) <= 1 for _, t, d in outline):
+            continue
+        outline.append([1, title, p])
+    return outline if len(outline) >= 4 else None
+
+
+# ---------------------------------------------------------------------------
+# v2 orchestration
+# ---------------------------------------------------------------------------
+def extract_v2(records, features):
+    """Return (outline, method, notes)."""
+    views = page_views(records)
+
+    out = overhaul_process_outline(records, features, views)
+    if out:
+        return out, "overhaul_process_manual", ["chapters + sub-procedure index sections"]
+
+    out = section_index_outline(records, features, views)
+    if out:
+        return out, "section_index", ["section index + running section/page headers"]
+
+    structured = extract_structured({"records": records, "features": features})
+    struct_outline = structured["outline"] if structured else []
+    major = major_heading_outline(records, features, views)
+    if struct_outline and len(struct_outline) >= 3:
+        major_strong = major and sum(
+            1 for row in major if re.match(r"(?i)^(PART|APPENDIX|EXECUTIVE SUMMARY)\b", row[1])
+        ) >= 2
+        if major_strong and len(struct_outline) < 25:
+            return major, "major_headings_over_fragmented_toc", [
+                "printed TOC rows too fragmented; used structural PART/APPENDIX headings"
+            ]
+        n_res = len(structured["resolved"]) if structured else 0
+        return struct_outline, "structured_toc", [
+            f"{len(structured['rows'])} TOC rows parsed, {n_res} resolved",
+            f"levels {levels_of(struct_outline)}",
+        ]
+    if major and len(major) >= 3:
+        return major, "major_headings", ["structural PART/APPENDIX/EXECUTIVE headings"]
+
+    spread = spread_heading_outline(records, features, views)
+    if spread and len(spread) >= 3:
+        return spread, "spread_headings", ["top headings from spread page halves"]
+
+    upper = uppercase_body_outline(records, features, views)
+    if upper and len(upper) >= 4:
+        return upper, "uppercase_body_headings", ["uppercase headings followed by prose"]
+
+    return None, "none", ["no v2 detector matched"]
+
+
+# ---------------------------------------------------------------------------
+# outline level summary / structured TOC helper
+# ---------------------------------------------------------------------------
+def levels_of(outline) -> dict:
+    c = Counter()
+    for row in outline:
+        c[str(row[0])] += 1
+    return dict(sorted(c.items(), key=lambda kv: int(kv[0])))
+
+
+def extract_structured(doc: dict):
+    views = page_views(doc["records"])
+    toc_pages, rows = parse_structured_toc(views)
+    if not rows:
+        return None
+    toc_set = {p for p, _ in toc_pages}
+    index = PageIndex(doc["records"], doc["features"], views, toc_set)
+    resolved = resolve_rows(rows, index, toc_set)
+    outline = build_outline(resolved, toc_pages=sorted(toc_set))
+    return {
+        "views": views, "toc_pages": toc_pages, "rows": rows, "index": index,
+        "resolved": resolved, "outline": outline,
+    }

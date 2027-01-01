@@ -712,20 +712,49 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 warnings.append("Original table of contents could not be read")
             outline = source_outline
             if analysis:
+                from .bookmark_cascade import (
+                    assist as cascade_assist,
+                    classify_existing_outline,
+                    extract_deterministic,
+                )
                 from .layout import bookmark_overview, bookmark_region
-                from .navigation import assist
                 from .smart import bundle_navigation, reading_records
 
                 features = analysis["features"]
+                read_records = list(reading_records(records, features))
                 authored = source_outline
                 if source_outline and job.get("bundle"):
                     authored, _ = bundle_navigation(source_outline, [], job["bundle"], records, features)
+                elif source_outline:
+                    existing = classify_existing_outline(source_outline, len(records))
+                    analysis["bookmark_existing_outline"] = existing
+                    if existing["kind"] == "machine":
+                        # Clear only clearly machine-generated scan/timestamp
+                        # outlines; authored outlines remain untouched.
+                        authored = []
                 local = analysis["toc"]
+                deterministic = None
                 if not authored:
+                    deterministic = extract_deterministic(read_records, features)
+                    if deterministic.get("outline"):
+                        local = deterministic["outline"]
+                    analysis["bookmark_deterministic"] = {
+                        "method": deterministic.get("method"),
+                        "rows": len(deterministic.get("outline") or []),
+                        "notes": deterministic.get("notes") or [],
+                        "fallback_applied": bool(deterministic.get("fallback_applied")),
+                    }
                     update(stage="Checking bookmark destinations")
-                    suggestions = assist(
-                        paths, db, job, list(reading_records(records, features)),
-                        features, local, check_work,
+                    suggestions = cascade_assist(
+                        paths,
+                        db,
+                        job,
+                        read_records,
+                        features,
+                        local,
+                        deterministic=deterministic,
+                        document=doc,
+                        check=check_work,
                         overview_for=lambda pages: bookmark_overview(doc, pages),
                         region_for=lambda number, box, clockwise: bookmark_region(doc, number, box, clockwise),
                     )
