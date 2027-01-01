@@ -301,5 +301,165 @@ def test_end_to_end_mock_adds_validated_row(monkeypatch):
         doc.close()
 
 
+def test_hybrid_gpu_busy_keeps_seed_without_network(monkeypatch):
+    from folderocr import assistant
+
+    doc, records, features, lines = _scenario()
+    try:
+        seed = [[1, "Introduction", 1], [1, "Hydraulic Pump", 3]]
+        monkeypatch.setattr(
+            assistant,
+            "request",
+            lambda *args, **kwargs: pytest.fail("GPU busy must not call provider"),
+        )
+
+        class BusyDB:
+            def jobs(self, states=None, limit=200):
+                return [{"id": "ocr", "state": "processing", "actual_device": "gpu"}]
+
+        saved = {
+            "config": {
+                "mode": "local",
+                "allow_http": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+                "automatic": True,
+            }
+        }
+        out = hybrid.run_hybrid(
+            records,
+            features,
+            seed,
+            saved,
+            BusyDB(),
+            {"id": "verify-job"},
+            doc,
+            lines=lines,
+            title="Test Manual",
+            seed_method="structured_toc",
+            max_calls=6,
+            max_seconds=60.0,
+            body_extract=False,
+            review=False,
+        )
+        assert out["outline"] == seed
+        assert out["seed_outline"] == seed
+        assert out["ok"] is False
+        assert out["stats"].get("calls", 0) >= 1
+    finally:
+        doc.close()
+
+
+def test_hybrid_cancellation_propagates_and_progress_is_non_fatal(monkeypatch):
+    from folderocr import assistant
+
+    doc, records, features, lines = _scenario()
+    try:
+        seed = [[1, "Introduction", 1]]
+
+        def cancel_now():
+            raise assistant.Cancelled("cancelled before start")
+
+        with pytest.raises(assistant.Cancelled, match="cancelled before start"):
+            hybrid.run_hybrid(
+                records, features, seed, {"config": {}}, None, {"id": "cancel-1"}, doc,
+                lines=lines, title="Test Manual", seed_method="structured_toc",
+                max_calls=12, max_seconds=60.0, body_extract=False, review=False,
+                cancel=cancel_now,
+            )
+
+        flag = {"cancel": False}
+
+        class CancelAfterResponseProvider:
+            instances = []
+
+            def __init__(self, saved, db, job, timeout=180.0, max_retries=1):
+                self.stats = _stats_stub()
+                self.chats = 0
+                CancelAfterResponseProvider.instances.append(self)
+
+            def chat(self, messages, tag="", images=None, fmt=None, timeout=None, num_predict=None, num_ctx=None):
+                self.chats += 1
+                result = _result(
+                    self,
+                    {"toc_or_index": [], "section_start": [], "figure_or_blank": [], "notes": ""},
+                )
+                flag["cancel"] = True
+                return result
+
+        monkeypatch.setattr(hybrid, "ProviderClient", CancelAfterResponseProvider)
+
+        def cancel_after_chat():
+            if flag["cancel"]:
+                raise assistant.Cancelled("cancelled after provider response")
+
+        with pytest.raises(assistant.Cancelled, match="cancelled after provider response"):
+            hybrid.run_hybrid(
+                records, features, seed, {}, None, {"id": "cancel-2"}, doc,
+                lines=lines, title="Test Manual", seed_method="structured_toc",
+                max_calls=12, max_seconds=60.0, body_extract=False, review=False,
+                cancel=cancel_after_chat,
+            )
+        assert CancelAfterResponseProvider.instances[-1].chats == 1
+
+        class FailingProgressProvider(FailingProvider):
+            pass
+
+        monkeypatch.setattr(hybrid, "ProviderClient", FailingProgressProvider)
+
+        def broken_progress(_message):
+            raise RuntimeError("progress UI failed")
+
+        out = hybrid.run_hybrid(
+            records, features, seed, {}, None, {"id": "progress"}, doc,
+            lines=lines, title="Test Manual", seed_method="structured_toc",
+            max_calls=6, max_seconds=60.0, body_extract=False, review=False,
+            progress=broken_progress,
+        )
+        assert out["outline"] == seed
+    finally:
+        doc.close()
+
+
+def test_hybrid_budget_uses_wall_clock_remaining_for_calls(monkeypatch):
+    doc, records, features, lines = _scenario()
+    try:
+        now = [100.0]
+        monkeypatch.setattr(hybrid.time, "monotonic", lambda: now[0])
+        seed = [[1, "Introduction", 1]]
+        instances = []
+
+        class SlowScoutProvider:
+            def __init__(self, saved, db, job, timeout=180.0, max_retries=1):
+                self.stats = _stats_stub()
+                self.calls = []
+                self.deadline = None
+                self.cancel = None
+                instances.append(self)
+
+            def chat(self, messages, tag="", images=None, fmt=None, timeout=None, num_predict=None, num_ctx=None):
+                self.calls.append({"tag": tag, "timeout": timeout})
+                now[0] += 60.0
+                return _result(
+                    self,
+                    {"toc_or_index": [2], "section_start": [], "figure_or_blank": [], "notes": ""},
+                )
+
+        monkeypatch.setattr(hybrid, "ProviderClient", SlowScoutProvider)
+        out = hybrid.run_hybrid(
+            records, features, seed, {}, None, {"id": "deadline"}, doc,
+            lines=lines, title="Test Manual", seed_method="structured_toc",
+            max_calls=12, max_seconds=50.0, body_extract=False, review=False,
+        )
+        provider = instances[0]
+        assert len(provider.calls) == 1
+        assert 0 < provider.calls[0]["timeout"] <= 50.0
+        assert provider.deadline is not None
+        assert out["outline"] == seed
+        assert out["budget_exhausted"] is True
+    finally:
+        doc.close()
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__]))

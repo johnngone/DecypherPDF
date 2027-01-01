@@ -10,14 +10,11 @@ import traceback
 from contextlib import closing
 from pathlib import Path
 
+from .assistant import Cancelled
 from .config import Paths, Profile, Resources
 from .db import Database
 from .files import atomic_json, fingerprint, publish, sha256, sync_dir, verified_copy
 from .naming import validate_job_paths
-
-
-class Cancelled(Exception):
-    pass
 
 
 class InputChanged(Exception):

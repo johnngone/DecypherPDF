@@ -254,12 +254,24 @@ def _response_output_text(response: dict) -> str:
 
 def classify_error(exc, elapsed: float = 0.0, timeout: float | None = None) -> str:
     """Classify a provider failure as ``timeout``, ``transient`` or ``permanent``."""
-    if isinstance(exc, assistant.SpendingLimit):
+    if isinstance(exc, (assistant.SpendingLimit, assistant.LocalGpuBusy)):
         return "permanent"
     if isinstance(exc, TimeoutError):
         return "timeout"
     message = str(exc or "").lower()
-    if any(token in message for token in ("timed out", "timeout", "time out", "deadline exceeded")):
+    if "gpu busy" in message:
+        return "permanent"
+    if any(
+        token in message
+        for token in (
+            "timed out",
+            "timeout",
+            "time out",
+            "deadline exceeded",
+            "deadline exhausted",
+            "deadline_exhausted",
+        )
+    ):
         return "timeout"
     status = getattr(exc, "status", None)
     if isinstance(status, bool) or not isinstance(status, int):
@@ -346,12 +358,25 @@ def _safe_error(exc, saved: dict | None = None) -> str:
 class ProviderClient:
     """Small synchronous chat client backed by the production assistant layer."""
 
-    def __init__(self, saved, db, job, timeout: float = DEFAULT_TIMEOUT, max_retries: int = 1):
+    def __init__(
+        self,
+        saved,
+        db,
+        job,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = 1,
+        *,
+        deadline: float | None = None,
+        cancel=None,
+    ):
         self.saved = saved
         self.db = db
         self.job = job
         self.timeout = float(timeout)
         self.max_retries = max(0, int(max_retries))
+        # Absolute monotonic deadline shared by every HTTP attempt/retry.
+        self.deadline = float(deadline) if deadline is not None else None
+        self.cancel = cancel
         self.stats = ProviderStats()
 
     def _invoke_chat(self, payload: dict, timeout_s: float):
@@ -401,15 +426,23 @@ class ProviderClient:
         timeout: float | None = None,
         num_predict: int | None = None,
         num_ctx: int | None = None,
+        deadline: float | None = None,
+        cancel=None,
     ) -> dict:
         """Send one chat turn, retrying transient failures within ``max_retries``.
 
         ``tag`` and ``num_ctx`` are accepted for compatibility with the
-        experiment client; they are not sent to the provider.
+        experiment client; they are not sent to the provider.  ``deadline`` is
+        an absolute ``time.monotonic()`` value; every attempt and retry uses
+        ``min(timeout, remaining)`` and no attempt starts after it passes.
         """
         del tag, num_ctx
         started = time.monotonic()
         timeout_s = float(timeout if timeout is not None else self.timeout)
+        cancel_fn = cancel if cancel is not None else self.cancel
+        deadlines = [float(x) for x in (self.deadline, deadline) if x is not None]
+        deadline_at = min(deadlines) if deadlines else None
+        stopped_by_deadline = False
         image_urls = [_data_url(image) for image in (images or [])]
         chat_messages = [dict(m) for m in (messages or []) if isinstance(m, dict)]
         saved = self.saved if isinstance(self.saved, dict) else {}
@@ -431,17 +464,35 @@ class ProviderClient:
         attempts = 0
         max_attempts = self.max_retries + 2  # initial + transient retries + one format fallback
         while attempts < max_attempts:
+            if cancel_fn is not None:
+                cancel_fn()
+            attempt_timeout = timeout_s
+            if deadline_at is not None:
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0:
+                    stopped_by_deadline = True
+                    last_kind = "timeout"
+                    break
+                attempt_timeout = min(timeout_s, remaining)
+                if attempt_timeout <= 0:
+                    stopped_by_deadline = True
+                    last_kind = "timeout"
+                    break
             attempts += 1
             attempt_started = time.monotonic()
             self.stats.calls += 1
             try:
-                content, thinking, usage, raw = invoke(payload, timeout_s)
+                content, thinking, usage, raw = invoke(payload, attempt_timeout)
+            except assistant.Cancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - every provider failure becomes a result
+                if isinstance(exc, assistant.Cancelled):
+                    raise
                 attempt_elapsed = time.monotonic() - attempt_started
                 self.stats.failed_calls += 1
                 self.stats.seconds += attempt_elapsed
                 last_err = exc
-                last_kind = classify_error(exc, attempt_elapsed, timeout_s)
+                last_kind = classify_error(exc, attempt_elapsed, attempt_timeout)
                 if last_kind == "timeout":
                     self.stats.timeouts += 1
                 if format_key and not format_fallback_used and _rejects_response_format(exc):
@@ -452,6 +503,8 @@ class ProviderClient:
                     transient_retries += 1
                     continue
                 break
+            if cancel_fn is not None:
+                cancel_fn()
             attempt_elapsed = time.monotonic() - attempt_started
             self.stats.ok_calls += 1
             self.stats.seconds += attempt_elapsed
@@ -467,13 +520,20 @@ class ProviderClient:
                 "raw": raw,
                 "error": None,
             }
+        if stopped_by_deadline:
+            error = "deadline_exhausted"
+            last_kind = "timeout"
+            if last_err is None:
+                last_err = TimeoutError("deadline exhausted")
+        else:
+            error = _safe_error(last_err, saved)
         return {
             "ok": False,
             "content": "",
             "thinking": "",
             "usage": {},
             "elapsed": time.monotonic() - started,
-            "error": _safe_error(last_err, saved),
+            "error": error,
             "error_kind": last_kind,
             "raw": None,
         }

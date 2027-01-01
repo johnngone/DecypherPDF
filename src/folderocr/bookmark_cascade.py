@@ -16,6 +16,8 @@ import logging
 import re
 import time
 
+from .assistant import Cancelled
+
 logger = logging.getLogger(__name__)
 WS = re.compile(r"\s+")
 
@@ -177,19 +179,107 @@ def classify_existing_outline(outline, pages=None):
             machine += 1
         elif re.search(r"(?:^|[-_])[A-Za-z0-9]{2,12}[-_]\d{12,}$", stem):
             machine += 1
-    if total >= 2 and machine >= max(2, int(0.6 * total)):
+    def overwhelming(count):
+        if total < 2:
+            return False
+        # Two-entry all-machine outlines are unambiguous; larger outlines must
+        # be overwhelmingly machine-generated so mixed authored rows survive.
+        if total == 2:
+            return count == 2
+        return count >= 3 and count / total >= 0.85
+
+    if overwhelming(machine):
         return {
             "kind": "machine",
             "confidence": round(machine / total, 2),
             "reason": f"{machine}/{total} entries are scan/timestamp names",
         }
-    if total >= 2 and bad_pages >= max(2, int(0.6 * total)):
+    if overwhelming(bad_pages):
         return {
             "kind": "machine",
             "confidence": round(bad_pages / total, 2),
             "reason": f"{bad_pages}/{total} entries have invalid pages",
         }
     return {"kind": "authored", "confidence": 1.0 - machine / total, "reason": "real title structure"}
+
+
+def _lines_have_heading_evidence(lines):
+    rows = []
+    sizes = []
+    for page in lines or []:
+        for line in page or []:
+            if not isinstance(line, dict):
+                continue
+            text = WS.sub(" ", str(line.get("text") or "")).strip()
+            if not text:
+                continue
+            try:
+                size = float(line.get("size") or 0.0)
+            except (TypeError, ValueError):
+                size = 0.0
+            rows.append((text, size, bool(line.get("bold"))))
+            if size > 0:
+                sizes.append(size)
+    if not rows:
+        return False
+    sizes.sort()
+    median = sizes[len(sizes) // 2] if sizes else 0.0
+    for text, size, bold in rows:
+        if len(text) < 2 or len(text) > 140:
+            continue
+        words = text.split()
+        if not (1 <= len(words) <= 16):
+            continue
+        if not re.search(r"[A-Za-z]{2,}", text):
+            continue
+        if text.endswith((".", "?", "!", ";", ",")):
+            continue
+        if re.match(r"(?i)^(?:page|sheet)\s+\d+\b", text):
+            continue
+        if re.match(
+            r"(?i)^(?:table\s+of\s+)?contents\b|^index\b|^(?:chapter|section|part|appendix)\b",
+            text,
+        ):
+            return True
+        if bold and median > 0 and size >= median * 1.05:
+            return True
+        if median > 0 and size >= median * 1.2 and size >= 11.0:
+            return True
+        if size >= 14.0 and (text.isupper() or text[:1].isupper()) and len(words) <= 10:
+            return True
+    return False
+
+
+def _has_structure_evidence(records, features, lines, deterministic):
+    method = str((deterministic or {}).get("method") or "")
+    if method and method not in {"none", "baseline"}:
+        return True
+    for feature in features or []:
+        if isinstance(feature, dict) and feature.get("headings"):
+            return True
+    if _lines_have_heading_evidence(lines):
+        return True
+    try:
+        from . import navigation
+
+        contents, refs, _headings, _folios = navigation.scan(records or [], features or [])
+    except Exception:  # noqa: BLE001 - evidence probing is best effort
+        return False
+    if contents or refs:
+        return True
+    # navigation.scan() also returns loose page_headings() for ordinary prose
+    # lines; those are not structural evidence. Only explicit contents/index
+    # references (above), feature headings, styled lines, or mastheads count.
+    # A printed contents/index masthead can be present even when the scan helper
+    # cannot build columns from sparse lines.
+    for page in lines or []:
+        for line in page or []:
+            if not isinstance(line, dict):
+                continue
+            text = WS.sub(" ", str(line.get("text") or "")).strip()
+            if re.fullmatch(r"(?i)(?:table\s+of\s+)?contents|index", text):
+                return True
+    return False
 
 
 def _structural_title(title):
@@ -234,7 +324,7 @@ def assess_outline(outline, lines, pages):
             valid += 1
             continue
         strict, evidence = V.validate_page(lines[page - 1], title, strict=True)
-        if strict or V.accept_lenient(evidence, "medium"):
+        if strict or V.lenient_destination(lines[page - 1], title, evidence):
             valid += 1
             if repeated_header:
                 junk += 1
@@ -259,6 +349,51 @@ def assess_outline(outline, lines, pages):
         "weak": bool(reasons) and (ratio < 0.85 or (junk >= 2 and ratio < 0.90)),
         "reasons": reasons,
     }
+
+
+def _semantic_quality_ok(candidate_q, current_q) -> bool:
+    """Reject a model stage that introduces unverified destinations, even when
+    a few bad rows would be diluted by many good ones."""
+    if candidate_q is None:
+        return False
+    cur = current_q or {}
+    if candidate_q.get("invalid", 0) > cur.get("invalid", 0):
+        return False
+    if candidate_q.get("ratio", 0.0) < max(0.0, cur.get("ratio", 0.0) - 0.03):
+        return False
+    return True
+
+
+def _prune_unverified_candidate(candidate, current, lines, pages):
+    """Drop model-added rows whose destinations do not validate semantically.
+
+    Existing seed rows are never pruned here (seed preservation checks handle
+    them). This keeps the good part of a model candidate instead of either
+    accepting a bad link or discarding a large valid outline for one caption /
+    table label."""
+    from . import bookmark_validate as V
+
+    protected = {
+        (str(title or "").strip(), int(page))
+        for _level, title, page in (current or [])
+        if isinstance(page, int)
+    }
+    kept = []
+    dropped = []
+    for level, title, page in candidate or []:
+        if not (1 <= page <= pages):
+            dropped.append({"title": title, "page": page, "reason": "page_out_of_range"})
+            continue
+        if (title, page) in protected:
+            # Seed rows are protected even if their evidence is borderline.
+            kept.append([level, title, page])
+            continue
+        strict, evidence = V.validate_page(lines[page - 1], title, strict=True)
+        if strict or V.lenient_destination(lines[page - 1], title, evidence):
+            kept.append([level, title, page])
+        else:
+            dropped.append({"title": title, "page": page, "reason": "unverified_destination"})
+    return _normalize_outline(kept, pages), dropped
 
 
 def _seed_rows_preserved(seed, final, lines, pages):
@@ -316,7 +451,11 @@ def should_try_patch(result):
 def should_try_hybrid(result, after_patch=False):
     quality = result.get("quality") or {}
     method = result.get("method") or ""
-    if method in {"major_headings_over_fragmented_toc", "major_headings"}:
+    if method in {
+        "major_headings_over_fragmented_toc",
+        "major_headings",
+        "structured_toc_flat",
+    }:
         return True
     if method == "none" and quality.get("rows", 0) == 0:
         return True
@@ -401,6 +540,17 @@ def assist(
         "method": "baseline",
         "notes": [],
     }
+    cancel_state = {"cancelled": False}
+
+    def checked():
+        if check is None:
+            return
+        try:
+            check()
+        except BaseException:
+            cancel_state["cancelled"] = True
+            raise
+
     seed = _normalize_outline(deterministic.get("outline") or local, len(records))
     if seed != _normalize_outline(local, len(records)):
         # Prefer the deterministic stack output when the caller passed a raw baseline.
@@ -423,16 +573,49 @@ def assist(
     started = time.time()
 
     # A clean deterministic outline is the default and skips the model.
-    fragmented = method in {"major_headings_over_fragmented_toc", "major_headings"}
+    fragmented = method in {
+        "major_headings_over_fragmented_toc",
+        "major_headings",
+        "structured_toc_flat",
+    }
     if not quality["weak"] and not fragmented:
         return None
+
+    # One/two-page documents with no contents or heading evidence gain nothing
+    # from model stages and would only burn latency/budget on noise.
+    if pages <= 2 and not _has_structure_evidence(
+        records, features, lines, deterministic
+    ):
+        checked()
+        stages.append(
+            {
+                "stage": "tiny_document_gate",
+                "skipped": "tiny_document_no_structure",
+                "reason": "tiny_document_no_structure",
+                "pages": pages,
+            }
+        )
+        result = _result(
+            seed,
+            seed,
+            "checked",
+            "deterministic",
+            stages,
+            usage={"seconds": round(time.time() - started, 2)},
+        )
+        result["quality"] = quality
+        result["note"] = "tiny_document_no_structure"
+        return result
 
     title = _document_title(job)
     try:
         budget = assistant.bookmark_budget(config, pages)
     except Exception:
         budget = {"calls": 32, "seconds": 600, "provider": "other"}
-    check()
+    base_seconds = float(budget.get("seconds") or 600)
+    model_budget_seconds = min(1800.0, max(600.0, base_seconds * 2))
+    model_deadline = time.monotonic() + model_budget_seconds
+    checked()
 
     from .bookmark_patch import run_patch_only
 
@@ -448,8 +631,10 @@ def assist(
     if try_patch:
         try:
             patch_calls = min(12, max(4, int(budget.get("calls") or 12)))
-            patch_seconds = min(600.0, float(budget.get("seconds") or 600))
-            check()
+            patch_seconds = min(
+                600.0, base_seconds, max(0.0, model_deadline - time.monotonic())
+            )
+            checked()
             patch_result = run_patch_only(
                 seed_outline=current,
                 lines=lines,
@@ -461,14 +646,24 @@ def assist(
                 max_calls=patch_calls,
                 max_seconds=patch_seconds,
                 max_rounds=5,
-                progress=lambda _message: check(),
+                cancel=checked,
             )
+            checked()
             candidate = _normalize_outline(patch_result.get("outline"), pages)
+            candidate, pruned = _prune_unverified_candidate(
+                candidate, current, lines, pages
+            )
             preserved, why = _seed_rows_preserved(seed, candidate, lines, pages)
-            if candidate and preserved:
+            patch_quality = assess_outline(candidate, lines, pages) if candidate else None
+            if (
+                candidate
+                and candidate != current
+                and preserved
+                and _semantic_quality_ok(patch_quality, current_quality)
+            ):
                 current = candidate
                 final_method = "patch_only"
-                current_quality = assess_outline(current, lines, pages)
+                current_quality = patch_quality
                 stages.append(
                     {
                         "stage": "patch_only",
@@ -477,18 +672,31 @@ def assist(
                         "quality": current_quality,
                         "stats": patch_result.get("stats"),
                         "stop_reason": patch_result.get("stop_reason"),
+                        "pruned_unverified": pruned[:20],
                     }
                 )
             else:
+                if not candidate or candidate == current:
+                    rejected = "empty_or_unchanged"
+                elif why:
+                    rejected = why
+                elif preserved:
+                    rejected = "semantic_quality_not_improved"
+                else:
+                    rejected = "empty_or_unchanged"
                 stages.append(
                     {
                         "stage": "patch_only",
                         "ok": False,
                         "rows": len(candidate),
-                        "rejected": why or "empty_or_unchanged",
+                        "rejected": rejected,
+                        "quality": patch_quality,
+                        "pruned_unverified": pruned[:20],
                     }
                 )
         except Exception as error:
+            if cancel_state["cancelled"] or isinstance(error, Cancelled) or type(error).__name__ == "Cancelled":
+                raise
             logger.warning("Patch-only bookmark stage failed: %s", type(error).__name__)
             stages.append(
                 {"stage": "patch_only", "ok": False, "error": type(error).__name__}
@@ -511,15 +719,17 @@ def assist(
             from .bookmark_hybrid import run_hybrid
 
             hybrid_calls = min(100, max(64, int(budget.get("calls") or 32)))
-            base_seconds = float(budget.get("seconds") or 600)
-            hybrid_seconds = min(1800.0, max(600.0, base_seconds * 2))
+            hybrid_seconds = min(
+                model_budget_seconds, max(0.0, model_deadline - time.monotonic())
+            )
             body_extract = method not in {
                 "structured_toc",
+                "structured_toc_flat",
                 "overhaul_process_manual",
                 "major_headings_over_fragmented_toc",
             }
             review = bool(fragmented or current_quality.get("weak"))
-            check()
+            checked()
             hybrid_result = run_hybrid(
                 records=records,
                 features=features,
@@ -535,16 +745,21 @@ def assist(
                 max_seconds=hybrid_seconds,
                 body_extract=body_extract,
                 review=review,
-                progress=lambda _message: check(),
+                cancel=checked,
             )
+            checked()
             candidate = _normalize_outline(hybrid_result.get("outline"), pages)
+            candidate, pruned = _prune_unverified_candidate(
+                candidate, current, lines, pages
+            )
             preserved, why = _seed_rows_preserved(current, candidate, lines, pages)
             hybrid_quality = assess_outline(candidate, lines, pages) if candidate else None
             if (
                 candidate
+                and candidate != current
                 and preserved
                 and (hybrid_result.get("ok") or candidate != current)
-                and (hybrid_quality is None or hybrid_quality["ratio"] >= current_quality.get("ratio", 0) - 0.05)
+                and _semantic_quality_ok(hybrid_quality, current_quality)
             ):
                 current = candidate
                 current_quality = hybrid_quality
@@ -557,19 +772,32 @@ def assist(
                         "quality": current_quality,
                         "budget_exhausted": bool(hybrid_result.get("budget_exhausted")),
                         "counts": hybrid_result.get("counts"),
+                        "pruned_unverified": pruned[:20],
                     }
                 )
             else:
+                if not candidate or candidate == current:
+                    rejected = "empty_or_unchanged"
+                elif why:
+                    rejected = why
+                elif preserved:
+                    rejected = "semantic_quality_not_improved"
+                else:
+                    rejected = "did_not_improve_or_failed"
                 stages.append(
                     {
                         "stage": "hybrid_staged",
                         "ok": False,
                         "rows": len(candidate),
-                        "rejected": why or "did_not_improve_or_failed",
+                        "rejected": rejected,
+                        "quality": hybrid_quality,
                         "budget_exhausted": bool(hybrid_result.get("budget_exhausted")),
+                        "pruned_unverified": pruned[:20],
                     }
                 )
         except Exception as error:
+            if cancel_state["cancelled"] or isinstance(error, Cancelled) or type(error).__name__ == "Cancelled":
+                raise
             logger.warning("Hybrid bookmark stage failed: %s", type(error).__name__)
             stages.append(
                 {"stage": "hybrid_staged", "ok": False, "error": type(error).__name__}

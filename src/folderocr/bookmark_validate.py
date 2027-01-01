@@ -245,7 +245,16 @@ def page_evidence(lines: list[dict], title: str, top_frac: float = 0.5) -> dict:
     head_score = 0.0
     head_line, head_y0 = "", None
     for text, y0, display in wins_y:
-        if table_like and not (display or y0 <= 0.12):
+        # A page that merely contains a table below its prose is not a table
+        # page. Allow short multi-word heading phrases through even when the
+        # global table heuristic fired; strict mode's position rule still
+        # rejects low table sub-labels.
+        phrase_like = (
+            len(text.split()) >= 2
+            and bool(norm_title(title))
+            and norm_title(title) == norm_title(text)
+        )
+        if table_like and not (display or y0 <= 0.12 or phrase_like):
             continue
         sc = title_sim(title, text)
         if _starts_with_title(title, text) and sc > any_score:
@@ -273,6 +282,41 @@ def page_evidence(lines: list[dict], title: str, top_frac: float = 0.5) -> dict:
     }
 
 
+def _heading_position_ok(title: str, y, line, *, strict: bool) -> bool:
+    """A heading low on the page is accepted only when its text is an exact
+    title match after removing a leading section/list identifier. This keeps
+    genuine lower-page headings (e.g. "Report Organization") while rejecting
+    table sub-labels such as "II. Revenue service tests" for a "Revenue
+    service test" bookmark."""
+    try:
+        yf = float(y)
+    except (TypeError, ValueError):
+        return False
+    if not strict or yf <= 0.72:
+        return True
+    nt = norm_title(title)
+    nl = norm_title(str(line or ""))
+    return bool(nt) and nt == nl
+
+
+def _is_contents_listing_page(lines: list[dict]) -> bool:
+    """True when the page itself is a printed contents/index listing."""
+    ordered = sorted(
+        lines or [],
+        key=lambda ln: (float(ln.get("y0") or 0.0), float(ln.get("x0") or 0.0)),
+    )
+    for ln in ordered[:15]:
+        y0 = float(ln.get("y0") or 0.0)
+        if y0 > 0.30:
+            break
+        txt = norm_text(ln.get("text") or "").strip(" .:")
+        if txt in {"index", "contents", "table of contents"} or txt.startswith(
+            ("table of contents", "contents ", "index ")
+        ):
+            return True
+    return False
+
+
 def validate_page(lines: list[dict], title: str, strict: bool = True) -> tuple[bool, dict]:
     """Accept a destination page when the title appears heading-like there, or
     when a long window (merged heading + following prose, or wrapped lines)
@@ -280,13 +324,33 @@ def validate_page(lines: list[dict], title: str, strict: bool = True) -> tuple[b
     ev = page_evidence(lines, title)
     thr = 0.78 if strict else 0.68
     ok = False
-    if ev["head_score"] >= thr and (ev["full_coverage"] >= 0.62 or ev["head_score"] >= 0.9):
+    # A short display-like line low on the page is often a table sub-label
+    # ("II. Revenue service tests") rather than the start of the section.
+    # Low-page matches therefore need an exact title match (after a leading
+    # identifier is removed); high-page matches keep the normal tolerance.
+    head_position_ok = _heading_position_ok(
+        title, ev.get("head_y"), ev.get("head_line"), strict=strict
+    )
+    if (
+        head_position_ok
+        and ev["head_score"] >= thr
+        and (ev["full_coverage"] >= 0.62 or ev["head_score"] >= 0.9)
+    ):
         ok = True
     if not ok and ev["top_score"] >= 0.8 and ev["top_coverage"] >= 0.62:
         ok = True
     # run-in heading (merged heading + following prose) or wrapped multi-line heading
     if not ok and ev["any_score"] >= 0.9 and ev["top_coverage"] >= 0.7:
-        ok = True
+        if _heading_position_ok(
+            title, ev.get("any_y"), ev.get("any_line"), strict=strict
+        ):
+            ok = True
+    if ok and strict and _is_contents_listing_page(lines):
+        # A contents/index entry is not a body section destination. Allow
+        # bookmarks that intentionally name the contents/index page itself.
+        nt = norm_text(title)
+        if not any(word in nt for word in ("index", "contents")):
+            ok = False
     return ok, ev
 
 
@@ -441,6 +505,28 @@ def accept_lenient(ev: dict, confidence: str = "medium") -> bool:
     if confidence == "high" and ev.get("any_score", 0.0) >= 0.86 and ev.get("full_coverage", 0.0) >= 0.8:
         return True
     return False
+
+
+def lenient_destination(lines: list[dict], title: str, ev: dict) -> bool:
+    """Lenient evidence still may not point at a low table label or a
+    contents/index listing for a body section."""
+    if not accept_lenient(ev, "medium"):
+        return False
+    if _is_contents_listing_page(lines):
+        nt = norm_text(title)
+        if not any(word in nt for word in ("index", "contents")):
+            return False
+    if ev.get("head_score", 0.0) >= 0.62 and ev.get("full_coverage", 0.0) >= 0.5:
+        if not _heading_position_ok(
+            title, ev.get("head_y"), ev.get("head_line"), strict=True
+        ):
+            return False
+    if ev.get("any_score", 0.0) >= 0.86 and ev.get("full_coverage", 0.0) >= 0.8:
+        if not _heading_position_ok(
+            title, ev.get("any_y"), ev.get("any_line"), strict=True
+        ):
+            return False
+    return True
 
 
 def top_lines_text(lines_page: list[dict], k: int = 6, max_chars: int = 220) -> str:

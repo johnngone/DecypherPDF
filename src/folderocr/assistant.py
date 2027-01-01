@@ -322,14 +322,32 @@ class SpendingLimit(ValueError):
     pass
 
 
-def _ensure_local_gpu_available(config, db):
+class Cancelled(Exception):
+    """Shared cancellation signal raised by job check callbacks."""
+
+
+class LocalGpuBusy(ValueError):
+    """The local assistant may not start while another GPU OCR job is active."""
+
+
+def _ensure_local_gpu_available(config, db, job=None):
     if db is None or config.mode != "local":
         return
-    if any(
-        j.get("actual_device") == "gpu" and j["state"] == "processing"
-        for j in db.jobs({"processing"})
-    ):
-        raise ValueError("GPU busy with OCR. Retry after processing.")
+    # Do not rely on the default 200-row page: a newer processing GPU job
+    # could otherwise be omitted and the guard would let a local call through.
+    try:
+        processing = db.jobs({"processing"}, limit=10000)
+    except TypeError:
+        processing = db.jobs({"processing"})
+    for active in processing:
+        if active.get("actual_device") != "gpu":
+            continue
+        if active.get("state", "processing") != "processing":
+            continue
+        # No skip-self: a job still in processing on the GPU is actively using
+        # the device. The worker moves to "verifying" before bookmark stages,
+        # so the legitimate bookmark flow is not blocked by its own job.
+        raise LocalGpuBusy("GPU busy with OCR. Retry after processing.")
 
 
 def _send_request(saved, route, payload, timeout=None):
@@ -406,6 +424,7 @@ def openai_bookmark_response(
 ):
     """Bill each Responses API bookmark turn against the assistant budget."""
     config = Assistant.model_validate(saved["config"])
+    _ensure_local_gpu_available(config, db, job)
     input_rate = max(2.0, config.input_rate)
     output_rate = max(10.0, config.output_rate)
     limit = payload["max_output_tokens"]
@@ -435,6 +454,7 @@ def chat_bookmark_response(
 ):
     """Bill a chat-completions bookmark turn against the same assistant budget."""
     config = Assistant.model_validate(saved["config"])
+    _ensure_local_gpu_available(config, db, job)
     limit = payload.get("max_tokens") or payload.get("max_completion_tokens") or 0
     estimate = (
         (input_estimate * config.input_rate + limit * config.output_rate) / 1e6
@@ -468,7 +488,7 @@ def bookmark_response(
 ):
     """Dispatch one shared bookmark-agent turn to the configured provider protocol."""
     config = Assistant.model_validate(saved["config"])
-    _ensure_local_gpu_available(config, db)
+    _ensure_local_gpu_available(config, db, job)
     if uses_openai_sol(saved["config"]):
         return openai_bookmark_response(
             saved, db, job, payload, input_estimate, timeout=timeout

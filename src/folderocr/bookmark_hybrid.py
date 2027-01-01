@@ -34,6 +34,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import bookmark_deterministic as det
 from . import bookmark_validate as V
+from .assistant import Cancelled
 from .bookmark_provider import ProviderClient, extract_json
 
 __all__ = [
@@ -703,6 +704,8 @@ class HybridAgent:
         progress=None,
         prep: dict | None = None,
         seed_raw=None,
+        cancel=None,
+        started_at: float | None = None,
     ):
         self.records = list(records or [])
         self.features = list(features or [])
@@ -715,12 +718,14 @@ class HybridAgent:
         self.review = bool(review)
         self.timeout = float(timeout) if timeout and float(timeout) > 0 else 240.0
         self.progress = progress
+        self.cancel = cancel
+        self._cancelled = False
         self.prep = prep if prep is not None else build_prep(
             self.records, self.features, title=self.title, base_outline=_clean_base_outline(seed_outline)
         )
         self.n = int(self.prep.get("pages") or len(self.records))
         self.budget_exhausted = False
-        self.run_t0 = time.monotonic()
+        self.run_t0 = float(started_at) if started_at is not None else time.monotonic()
         self.local_calls = 0
         self.ok_calls = 0
         self.call_exceptions = 0
@@ -731,6 +736,7 @@ class HybridAgent:
         self.client = None
         try:
             self.client = ProviderClient(saved, db, job, timeout=self.timeout, max_retries=1)
+            self._sync_client_budget()
         except Exception as exc:  # noqa: BLE001 - provider failure must keep the seed outline
             self.provider_init_error = f"provider_init_failed:{type(exc).__name__}"
         self.renderer = None
@@ -763,6 +769,31 @@ class HybridAgent:
         except Exception:  # noqa: BLE001 - progress callbacks must never break the run
             pass
 
+    def _check_cancel(self) -> None:
+        if self.cancel is None:
+            return
+        try:
+            self.cancel()
+        except BaseException:
+            self._cancelled = True
+            raise
+
+    def _remaining_seconds(self) -> float:
+        return max(0.0, self.max_seconds - (time.monotonic() - self.run_t0))
+
+    def _sync_client_budget(self) -> None:
+        client = self.client
+        if client is None:
+            return
+        for name, value in (
+            ("deadline", self.run_t0 + self.max_seconds),
+            ("cancel", self._check_cancel),
+        ):
+            try:
+                setattr(client, name, value)
+            except Exception:  # noqa: BLE001 - third-party/fake clients may be immutable
+                pass
+
     def finish_stage(self, name: str, t0: float) -> None:
         self.stage_times[name] = round(time.monotonic() - t0, 2)
 
@@ -770,14 +801,13 @@ class HybridAgent:
         return int(max(self.local_calls, _stat_number(getattr(self.client, "stats", None), "calls")))
 
     def budget_ok(self) -> bool:
+        self._check_cancel()
         if self.budget_exhausted:
             return False
         if self._provider_calls() >= self.max_calls:
             self.budget_exhausted = True
             return False
-        stats = getattr(self.client, "stats", None)
-        used = max(time.monotonic() - self.run_t0, _stat_number(stats, "seconds"))
-        if used >= self.max_seconds:
+        if self._remaining_seconds() <= 0:
             self.budget_exhausted = True
             return False
         return True
@@ -786,13 +816,17 @@ class HybridAgent:
         return max(0, self.max_calls - self._provider_calls())
 
     def _call_timeout(self, base: float) -> float:
-        return min(float(base), self.timeout)
+        return max(0.0, min(float(base), self.timeout, self._remaining_seconds()))
 
     def qwen_call(self, tag: str, prompt: str, images=None, timeout: float | None = None, num_predict: int = 1000):
+        self._check_cancel()
         if not self.budget_ok():
             return None
-        self.local_calls += 1
         call_timeout = self._call_timeout(timeout if timeout is not None else self.timeout)
+        if call_timeout <= 0:
+            self.budget_exhausted = True
+            return None
+        self.local_calls += 1
         messages = [
             {"role": "system", "content": "You are a precise document-structure analyst. Reply with JSON only."},
             {"role": "user", "content": prompt},
@@ -802,6 +836,8 @@ class HybridAgent:
                 "ok": False, "content": "", "usage": {}, "elapsed": 0.0,
                 "error": self.provider_init_error or "provider_unavailable", "raw": None,
             }
+        self._sync_client_budget()
+        self._check_cancel()
         try:
             result = self.client.chat(
                 messages,
@@ -811,12 +847,17 @@ class HybridAgent:
                 timeout=call_timeout,
                 num_predict=num_predict,
             )
+        except Cancelled:
+            raise
         except Exception as exc:  # noqa: BLE001 - every provider failure becomes a result
+            if self._cancelled or isinstance(exc, Cancelled):
+                raise
             self.call_exceptions += 1
             return {
                 "ok": False, "content": "", "usage": {}, "elapsed": 0.0,
                 "error": f"exception:{type(exc).__name__}", "raw": None,
             }
+        self._check_cancel()
         if not isinstance(result, dict):
             return {
                 "ok": False, "content": "", "usage": {}, "elapsed": 0.0,
@@ -861,6 +902,7 @@ class HybridAgent:
         sheets = []
         agg = {"toc_or_index": set(), "section_start": set(), "figure_or_blank": set()}
         for ci, chunk in enumerate(chunks):
+            self._check_cancel()
             sheet = self.renderer.contact_sheet(chunk, cols, dpi)
             prompt = (
                 f"The image is a contact sheet of {len(chunk)} scanned pages; the yellow labels p{{n}} "
@@ -939,6 +981,7 @@ class HybridAgent:
         }
         self._emit_progress(f"hybrid toc extract: {len(candidates)} candidate pages")
         for ci, p in enumerate(candidates):
+            self._check_cancel()
             if not self.budget_ok():
                 out["budget_exhausted"] = True
                 break
@@ -1059,6 +1102,7 @@ class HybridAgent:
         out = {"pages": [], "candidates": cand, "cap": cap, "truncated_candidates": max(0, len(cand) - cap)}
         self._emit_progress(f"hybrid body extract: {min(len(cand), cap)} of {len(cand)} pages")
         for bi, p in enumerate(cand[:cap]):
+            self._check_cancel()
             if not self.budget_ok():
                 out["budget_exhausted"] = True
                 break
@@ -1210,6 +1254,7 @@ class HybridAgent:
         decisions = []
         batch_size = 5
         for bi in range(0, len(items), batch_size):
+            self._check_cancel()
             batch = items[bi:bi + batch_size]
             if not self.budget_ok():
                 decisions.extend(
@@ -1272,6 +1317,7 @@ class HybridAgent:
     def _adjudicate_visual(self, items: list[dict], tag_prefix: str) -> list[dict]:
         decisions = []
         for it in items:
+            self._check_cancel()
             if not self.budget_ok():
                 decisions.append({"id": it["id"], "page": None, "confidence": "low", "reason": "budget_exhausted", "budget": True})
                 continue
@@ -1356,11 +1402,12 @@ class HybridAgent:
             return False, ev
         if confidence == "low":
             return False, ev
-        if ev["head_score"] >= 0.72 and ev["full_coverage"] >= 0.6:
+        allowed = V.lenient_destination(self.flines[page - 1], title, ev)
+        if allowed and ev["head_score"] >= 0.72 and ev["full_coverage"] >= 0.6:
             return True, ev
-        if ev["top_score"] >= 0.78 and ev["top_coverage"] >= 0.55:
+        if allowed and ev["top_score"] >= 0.78 and ev["top_coverage"] >= 0.55:
             return True, ev
-        if confidence == "high" and ev["any_score"] >= 0.86 and ev["full_coverage"] >= 0.8:
+        if allowed and confidence == "high" and ev["any_score"] >= 0.86 and ev["full_coverage"] >= 0.8:
             return True, ev
         return False, ev
 
@@ -1370,6 +1417,7 @@ class HybridAgent:
 
     def _stage_resolve(self) -> dict:
         t0 = time.monotonic()
+        self._check_cancel()
         self.stage_scout()
         toc = self.stage_toc_extract()
         body = self.stage_body_extract() if self.body_extract else {"pages": []}
@@ -1523,8 +1571,9 @@ class HybridAgent:
                 })
         for row in body_rows:
             title = row["title"]
-            ok_strict, ev = V.validate_page(self.flines[row["page"] - 1], title, strict=True)
-            ok = ok_strict or ev["head_score"] >= 0.62 or ev["top_score"] >= 0.68 or (ev["any_score"] >= 0.8 and ev["full_coverage"] >= 0.7)
+            page_lines = self.flines[row["page"] - 1]
+            ok_strict, ev = V.validate_page(page_lines, title, strict=True)
+            ok = ok_strict or V.lenient_destination(page_lines, title, ev)
             if ok:
                 new_candidates.append({**row, "printed_page": "", "decision": "body_visual", "evidence": ev})
             else:
@@ -1571,6 +1620,7 @@ class HybridAgent:
                     folio_votes[pp][int(row["page"])] += 1
             remaining_items = []
             for it in items:
+                self._check_cancel()
                 pp = clean_printed(it.get("printed_page", ""))
                 votes = folio_votes.get(pp) if re.fullmatch(r"\d{1,4}", pp or "") else None
                 if it.get("kind") == "new_toc" and votes:
@@ -1604,6 +1654,7 @@ class HybridAgent:
                 if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
                     resolved_pages[int(pp)] = int(ranked[0][0])
             for it in list(items):
+                self._check_cancel()
                 if it.get("kind") != "new_toc":
                     continue
                 pp = clean_printed(it.get("printed_page", ""))
@@ -1780,6 +1831,7 @@ class HybridAgent:
         # retries: unresolved items with plausible candidates, bounded to 1 visual retry
         retry_ranked = []
         for it in items:
+            self._check_cancel()
             if it["id"] in resolved_items:
                 continue
             last = next((r for r in reversed(adj_log) if r["item_id"] == it["id"]), None)
@@ -1803,6 +1855,7 @@ class HybridAgent:
 
         # ---------- E. finalize resolution records
         for it in items:
+            self._check_cancel()
             res = resolved_items.get(it["id"])
             if it["kind"] == "v2":
                 dec = next(d for d in v2_decisions if d["index"] == it["v2_index"])
@@ -1891,6 +1944,7 @@ class HybridAgent:
         ops, log = [], []
         nb = math.ceil(len(outline) / batch_size)
         for bi in range(nb):
+            self._check_cancel()
             batch = [(i, outline[i]) for i in range(bi * batch_size, min((bi + 1) * batch_size, len(outline)))]
             if not self.budget_ok():
                 log.append({"batch": bi, "skipped": "budget_exhausted"})
@@ -2174,6 +2228,7 @@ class HybridAgent:
     # ------------------------------------------------------------------ run
     def run(self) -> dict:
         t_start = time.monotonic()
+        self._check_cancel()
         scout = self.stage_scout()
         toc = self.stage_toc_extract()
         body = self.stage_body_extract() if self.body_extract else {"pages": [], "candidates": [], "seconds": 0.0}
@@ -2298,6 +2353,7 @@ def run_hybrid(
     review=None,
     timeout=240.0,
     progress=None,
+    cancel=None,
 ):
     """Run the bounded hybrid staged bookmark agent in memory.
 
@@ -2311,6 +2367,8 @@ def run_hybrid(
     ``method`` (``"hybrid_staged"``), ``error`` and compact ``diagnostics``.
     """
     started = time.monotonic()
+    if cancel is not None:
+        cancel()
     records = list(records or [])
     features = list(features or [])
     seed_copy = _seed_copy(seed_outline)
@@ -2350,9 +2408,15 @@ def run_hybrid(
             progress=progress,
             prep=prep,
             seed_raw=seed_copy,
+            cancel=cancel,
+            started_at=started,
         )
         return agent.run()
+    except Cancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 - never break the caller; fall back to the seed outline
+        if getattr(agent, "_cancelled", False) or isinstance(exc, Cancelled):
+            raise
         return _failure_result(seed_copy, n_pages, started, _safe_error(exc), agent=agent)
     finally:
         if agent is not None:

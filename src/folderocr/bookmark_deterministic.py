@@ -1080,7 +1080,7 @@ def overhaul_process_outline(records, features, views) -> list | None:
 
     def parse_chap_sect(txt: str):
         chap = None
-        m = re.search(r"(?i)\bCHAPT(?:ER)?\.?\s*([0-9Il]{1,2})\b", txt)
+        m = re.search(r"(?i)\bCHAPT(?:ER)?[.\s]*([0-9Il]{1,2})\b", txt)
         if m:
             digits = m[1].replace("I", "1").replace("l", "1")
             if digits.isdigit():
@@ -1103,9 +1103,15 @@ def overhaul_process_outline(records, features, views) -> list | None:
                 roman_vals = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6}
                 pg = roman_vals.get(m[1].lower())
         sect = None
-        m = re.search(r"(?i)\bSECT\.?\s*([IVX]+)\b", txt)
+        m = re.search(
+            r"(?i)\b(?:SECTION|SECT)[.\s]*([IVXl1|工]{1,4})(?=[\s:.,;\-]|$)", txt
+        )
         if m:
-            sect = m[1].upper()
+            sect = "".join(
+                "I" if ch in "Iil1|工" else ch.upper()
+                for ch in m[1]
+                if ch.upper() in "IVX" or ch in "il1|工"
+            )
         return chap, pg, sect
 
     page_info = {}
@@ -1133,6 +1139,30 @@ def overhaul_process_outline(records, features, views) -> list | None:
         page_info[p] = info
         if chap is not None and (pg is not None or info["sub_index"]):
             chap_pages[chap].append(p)
+
+    # Repair a chapter's SUB PROCEDURE INDEX page when its top header lost
+    # the chapter number. Take the number from the following procedure page
+    # (not from arbitrary neighboring front-matter pages, which can carry a
+    # different chapter number in release notices).
+    for p in range(1, n + 1):
+        info = page_info[p]
+        if info["chap"] is not None or not info["sub_index"]:
+            continue
+        for q in (p + 1, p + 2):
+            if q > n:
+                continue
+            qinfo = page_info[q]
+            if qinfo["sub_index"]:
+                continue
+            if qinfo["chap"] is None:
+                continue
+            # Prefer a procedure-body page (has a section/folio header), not
+            # an unrelated front-matter or next-chapter page.
+            if qinfo.get("sect") is None and qinfo.get("pg") is None:
+                continue
+            info["chap"] = qinfo["chap"]
+            chap_pages[info["chap"]].append(p)
+            break
 
     # TOC chapter titles from front table of contents page(s)
     toc_titles: dict[int, str] = {}
@@ -1254,57 +1284,146 @@ def overhaul_process_outline(records, features, views) -> list | None:
         return smart_title(fallback) if fallback else f"Chapter {ch}"
 
     def parse_sub_sections(ip: int, ch: int):
-        view = views[ip - 1][0]
-        toks = [t for t in view.toks if 0.22 <= t.y <= 0.82]
-        anchors = []
-        for t in toks:
-            m = re.fullmatch(r"([IVX]{1,4})\s*\.?", t.text.strip())
-            if m and t.x0 < 0.36 and t.y > 0.28:
-                anchors.append((t.y, t.x0, m[1]))
-        anchors.sort()
-        # keep first valid row per roman numeral
-        seen_roman = set()
-        dedup = []
-        for y, x0, r in anchors:
-            if r in seen_roman:
+        """Parse the complete sub-procedure table on ``ip``.
+
+        Rows are clustered from the roman-numeral and page-number columns, so
+        a missing roman numeral, a missing folio token, or a wrapped title does
+        not make an entire procedure disappear. Destinations are resolved by
+        matching the chapter + section header in the body; the index folio is
+        only a preference, never trusted as a blind arithmetic offset.
+        """
+        toks = [
+            t for v in views[ip - 1] for t in v.toks
+            if 0.20 <= t.y <= 0.80
+        ]
+        page_col = re.compile(r"^(\d{1,3})(?:\s*[-–—]\s*\d{1,3})?$")
+        roman_re = re.compile(r"^([IVX]{1,4})\.?$")
+
+        seeds = []
+        for t in sorted(toks, key=lambda x: (x.y, x.x0)):
+            s = t.text.strip()
+            is_roman = t.x0 < 0.34 and bool(roman_re.fullmatch(s))
+            is_page = t.x0 > 0.62 and bool(page_col.fullmatch(s))
+            if not (is_roman or is_page):
                 continue
-            seen_roman.add(r)
-            dedup.append((y, x0, r))
-        anchors = dedup
-        out = []
-        for i, (y, x0, roman) in enumerate(anchors):
-            next_y = anchors[i + 1][0] if i + 1 < len(anchors) else y + 0.10
-            band = [t for t in toks if y - 0.015 <= t.y < next_y - 0.012 and t not in []]
-            # exclude tokens left of / at the roman column
-            band = [t for t in band if t.x0 > x0 + 0.03]
-            page_toks = [t for t in band if t.x0 > 0.70 and re.fullmatch(r"\d{1,3}", t.text.strip())]
-            title_toks = [t for t in band if t.x0 <= 0.72 and re.search(r"[A-Za-z]{2}", t.text) and not is_dots(t.text)]
-            # dedupe tokens horizontally repeated (OHR?)
-            title = clean_title(" ".join(t.text for t in sorted(title_toks, key=lambda t: (round(t.y, 2), t.x0))))
+            hit = None
+            for seed in seeds:
+                if abs(seed["y"] - t.y) <= 0.016:
+                    hit = seed
+                    break
+            if hit is None:
+                hit = {"y": t.y, "roman": None, "page": None, "titles": []}
+                seeds.append(hit)
+            if is_roman:
+                hit["roman"] = roman_re.fullmatch(s)[1]
+            if is_page:
+                m = page_col.fullmatch(s)
+                hit["page"] = int(m[1])
+        seeds.sort(key=lambda x: x["y"])
+        # Discard header/approval lines outside the actual table body.
+        seeds = [s for s in seeds if 0.25 <= s["y"] <= 0.78 and (s["roman"] or s["page"] is not None)]
+        seeds.sort(key=lambda x: x["y"])
+
+        for t in toks:
+            if not (0.24 <= t.x0 <= 0.80):
+                continue
+            stripped = t.text.strip()
+            if roman_re.fullmatch(stripped) or page_col.fullmatch(stripped):
+                continue
+            if not re.search(r"[A-Za-z]{2}", t.text) or is_dots(t.text):
+                continue
+            if stripped.upper() in {"SECTION", "PAGE"}:
+                continue
+            nearest = None
+            nearest_d = 1.0
+            for seed in seeds:
+                d = abs(t.y - seed["y"])
+                if d < nearest_d:
+                    nearest, nearest_d = seed, d
+            # Same-row title tokens attach to the nearest seed. Continuation
+            # lines just below a row attach to the preceding row, not to a
+            # tightly spaced following row.
+            target = None
+            if nearest is not None and nearest_d <= 0.012:
+                target = nearest
+            else:
+                prev = None
+                for seed in seeds:
+                    if seed["y"] <= t.y + 0.006:
+                        prev = seed
+                    else:
+                        break
+                if prev is not None and 0.0 < t.y - prev["y"] <= 0.032:
+                    target = prev
+            if target is not None:
+                target["titles"].append(t)
+
+        def _int_to_roman(value: int) -> str:
+            table = (
+                (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+                (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+                (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+            )
+            out = []
+            for number, symbol in table:
+                while value >= number:
+                    out.append(symbol)
+                    value -= number
+            return "".join(out)
+
+        rows = []
+        last_roman_num = 0
+        for seed in seeds:
+            title = " ".join(
+                tok.text.strip()
+                for tok in sorted(seed["titles"], key=lambda x: (round(x.y, 3), x.x0))
+            )
+            title = clean_title(title)
             title = re.sub(r"(?i)^(?:for\s+)?wabco\s+", "", title)
             if not title:
                 continue
-            sec_page = int(page_toks[0].text.strip()) if page_toks else None
+            roman = seed["roman"]
+            if roman:
+                roman_vals = {"I": 1, "V": 5, "X": 10}
+                total = 0
+                for i, ch_ in enumerate(roman):
+                    val = roman_vals.get(ch_, 0)
+                    if i + 1 < len(roman) and roman_vals.get(roman[i + 1], 0) > val:
+                        total -= val
+                    else:
+                        total += val
+                if total <= last_roman_num:
+                    continue
+                last_roman_num = total
+            else:
+                last_roman_num += 1
+                roman = _int_to_roman(last_roman_num)
+            rows.append({
+                "roman": roman, "title": title,
+                "start": seed["page"], "y": seed["y"],
+            })
+
+        chapter_set = sorted(set(chap_pages.get(ch, [])))
+        out = []
+        for row in rows:
+            roman, title, start = row["roman"], row["title"], row["start"]
             target = None
-            if sec_page is not None and (pg2 := page_info[ip]["pg"]):
-                target = ip + (sec_page - pg2)
-                if not (ip < target <= n):
-                    target = None
-            # verify target is within chapter pages and section header / roman matches
-            chapter_set = set(chap_pages.get(ch, []))
-            if target is not None and chapter_set and target not in chapter_set:
-                # try nearby page inside chapter
-                near = [q for q in chapter_set if abs(q - target) <= 2]
-                target = near[0] if len(near) == 1 else None
-            if target is not None and sec_page is not None:
-                tinfo = page_info.get(target, {})
-                if tinfo.get("sect") and tinfo["sect"] != roman:
-                    # search chapter pages with matching roman near expectation
-                    opts = [q for q in chapter_set if page_info.get(q, {}).get("sect") == roman]
-                    target = min(opts, key=lambda q: abs(q - target)) if opts else target
-            if target is None:
-                opts = [q for q in chapter_set if q > ip and page_info.get(q, {}).get("sect") == roman]
-                target = opts[0] if opts else None
+            candidates = [
+                q for q in chapter_set
+                if q > ip and page_info.get(q, {}).get("sect") == roman
+            ]
+            if start is not None:
+                exact = [q for q in candidates if page_info.get(q, {}).get("pg") == start]
+                if exact:
+                    target = min(exact)
+            if target is None and candidates:
+                target = min(candidates)
+            if target is None and start is not None:
+                pg2 = page_info.get(ip, {}).get("pg")
+                if pg2:
+                    guess = ip + (start - pg2)
+                    if ip < guess <= n and guess in set(chapter_set):
+                        target = guess
             if target is not None:
                 out.append((roman, title, target))
         return out
@@ -1366,6 +1485,14 @@ def overhaul_process_outline(records, features, views) -> list | None:
         idx = chapter_idx[ch]
         outline.append([1, f"Chapter {ch} - {chapter_title(ch)}", start])
         if idx is not None:
+            index_tokens = " ".join(
+                t.text for v in views[idx - 1] for t in v.toks if t.y < 0.45
+            )
+            if re.search(
+                r"(?i)approval\s+sign\s*off\s+page|sub\s*procedure\s+index\s+page",
+                index_tokens,
+            ):
+                outline.append([2, "Subprocedure Index", idx])
             seen_sections = set()
             for _roman, title, target in parse_sub_sections(idx, ch):
                 tkey = heading_key(title)
@@ -1396,6 +1523,120 @@ def overhaul_process_outline(records, features, views) -> list | None:
 # ---------------------------------------------------------------------------
 # section index + "Section <roman> Page 1" running headers
 # ---------------------------------------------------------------------------
+def _view_word_counts(views) -> Counter:
+    counts: Counter = Counter()
+    for pviews in views:
+        for view in pviews:
+            for tok in view.toks:
+                for word in re.findall(r"[A-Za-z]{3,}", tok.text.upper()):
+                    counts[word] += 1
+    return counts
+
+
+GLUED_WORD_GUARD = {
+    "TROUBLESHOOTING", "COUNTERBALANCE", "COUNTERSHAFT", "TRANSFORMER",
+    "TRANSFORMERS", "PERFORMANCE", "MAINTENANCE", "UNDERSTANDING",
+}
+
+
+def _split_glued_heading_word(word: str, counts: Counter) -> str:
+    """Conservatively split an all-caps OCR merge such as RAILWAYMOTORS.
+
+    Only very long merged forms that occur once are considered, both parts
+    must be independently common (>=5 occurrences), and common closed
+    compounds are left alone. This avoids corrupting legitimate words such
+    as OVERHAUL, COUNTERSHAFT, or TROUBLESHOOTING.
+    """
+    word = word.strip(".,;:()")
+    if len(word) < 12 or not word.isalpha() or not word.isupper():
+        return word
+    if word in GLUED_WORD_GUARD or counts.get(word, 0) > 1:
+        return word
+    best = None
+    for i in range(5, len(word) - 4):
+        left, right = word[:i], word[i:]
+        lc, rc = counts.get(left, 0), counts.get(right, 0)
+        if lc < 5 or rc < 5:
+            continue
+        score = min(lc, rc) * 10 + lc + rc
+        if best is None or score > best[0]:
+            best = (score, left + " " + right)
+    return best[1] if best else word
+
+
+def _section_opening_headings(views, page: int, counts: Counter) -> list[str]:
+    """Read display headings below a 'Section <roman> Page 1' running header.
+    Returns top-of-page candidates because some openers carry a series kicker
+    line above the actual section title."""
+    candidates = []
+    for view in views[page - 1]:
+        rows = cluster_rows(
+            [t for t in view.toks if 0.045 <= t.y <= 0.27], tol=0.008
+        )
+        for row in rows:
+            txt = row_text(row)
+            y = sum(t.y for t in row) / len(row)
+            if not txt or re.search(r"(?i)^section\s*[IVX]+\b", txt):
+                continue
+            if txt.endswith(":"):
+                continue
+            letters = [c for c in txt if c.isalpha()]
+            if len(letters) < 3 or len(txt) > 80 or len(txt.split()) > 8:
+                continue
+            if sum(c.isupper() for c in letters) / len(letters) < 0.8:
+                continue
+            if re.search(r"\d", txt):
+                continue
+            if re.match(
+                r"(?i)^(?:warning|caution|danger|notice|note|important|"
+                r"attention|safety|reminder|prohibited)\b",
+                txt.strip(),
+            ):
+                continue
+            if re.fullmatch(
+                r"(?i)(general|introduction|preface|contents|index|summary|scope|purpose)",
+                txt.strip(" ."),
+            ):
+                continue
+            candidates.append((y, txt))
+    labels = []
+    for _y, txt in sorted(candidates):
+        cleaned = clean_title(txt)
+        words = [
+            _split_glued_heading_word(w, counts)
+            for w in cleaned.split()
+        ]
+        label = smart_title(" ".join(words))
+        if label and label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _choose_section_heading(candidates: list[str], index_title: str) -> str:
+    if not candidates:
+        return smart_title(index_title) if index_title else ""
+    if not index_title:
+        return candidates[0]
+    index_key = heading_key(index_title).replace(" ", "")
+    ranked = sorted(
+        enumerate(candidates),
+        key=lambda item: (
+            -SequenceMatcher(
+                None, heading_key(item[1]).replace(" ", ""), index_key
+            ).ratio(),
+            item[0],
+        ),
+    )
+    best_ratio = SequenceMatcher(
+        None, heading_key(ranked[0][1]).replace(" ", ""), index_key
+    ).ratio()
+    # When the printed index title resembles one of the display headings,
+    # use that heading (e.g. an opener with a series kicker line above the
+    # actual section title). When the index disagrees with every body
+    # heading, trust the body's primary heading.
+    return ranked[0][1] if best_ratio >= 0.72 else candidates[0]
+
+
 def section_index_outline(records, features, views) -> list | None:
     n = len(records)
     section_index: dict[str, str] = {}
@@ -1497,9 +1738,13 @@ def section_index_outline(records, features, views) -> list | None:
     for p in extra_contents:
         outline.append([1, "Contents (Mechanical Section)", p])
     roman_order = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
+    word_counts = _view_word_counts(views)
     for roman, p in sorted(dests.items(), key=lambda kv: (kv[1], roman_order.get(kv[0], 99))):
-        title = section_index.get(roman, "")
-        label = smart_title(title) if title else f"Section {roman}"
+        index_title = section_index.get(roman, "")
+        candidates = _section_opening_headings(views, p, word_counts)
+        label = _choose_section_heading(candidates, index_title)
+        if not label:
+            label = f"Section {roman}"
         outline.append([1, label, p])
     outline.sort(key=lambda r: r[2])
     return outline if len(outline) >= 4 else None
@@ -1802,9 +2047,11 @@ def extract_v2(records, features):
         major_strong = major and sum(
             1 for row in major if re.match(r"(?i)^(PART|APPENDIX|EXECUTIVE SUMMARY)\b", row[1])
         ) >= 2
-        if major_strong and len(struct_outline) < 25:
-            return major, "major_headings_over_fragmented_toc", [
-                "printed TOC rows too fragmented; used structural PART/APPENDIX headings"
+        flat_toc = set(levels_of(struct_outline)) <= {"1"}
+        if major_strong and 12 <= len(struct_outline) < 40 and flat_toc:
+            return struct_outline, "structured_toc_flat", [
+                "flat printed TOC anchored to structural PART/APPENDIX headings",
+                f"{len(structured['rows'])} TOC rows parsed, {len(structured['resolved'])} resolved",
             ]
         n_res = len(structured["resolved"]) if structured else 0
         return struct_outline, "structured_toc", [
@@ -1835,6 +2082,163 @@ def levels_of(outline) -> dict:
     return dict(sorted(c.items(), key=lambda kv: int(kv[0])))
 
 
+def _heading_match_on_page(title: str, views, page: int):
+    """Best heading-row match for ``title`` on ``page``.
+
+    Unlike the bag-of-words page score used as a fallback by the old resolver,
+    this scores short display rows and penalises matches low on the page (for
+    example table sub-labels such as ``II. Revenue service tests``).
+    """
+    title_key = heading_key(title)
+    title_tokens = [
+        t for t in title_key.split() if t not in STOP and len(t) >= 2
+    ] or title_key.split()
+    if not title_tokens:
+        return None
+    best = None
+    for view in views[page - 1]:
+        # Each Tok is one OCR line (already a column line on two-column
+        # scans). Do not cluster by y across columns: that would merge a left
+        # heading with unrelated right-column prose at the same height. Build
+        # single-line candidates plus wrapped same-column windows.
+        toks = sorted(view.toks, key=lambda t: (t.y, t.x0))
+        line_candidates = []
+        for i, tok in enumerate(toks):
+            txt = tok.text.strip()
+            if not txt:
+                continue
+            line_candidates.append((tok.y, txt))
+            parts = [txt]
+            prev = tok
+            for j in range(i + 1, min(i + 3, len(toks))):
+                nxt = toks[j]
+                gap = nxt.y - prev.y
+                if gap < 0.004 or gap > 0.035 or abs(nxt.x0 - prev.x0) > 0.09:
+                    break
+                parts.append(nxt.text.strip())
+                line_candidates.append((tok.y, " ".join(parts)))
+                prev = nxt
+        for y, txt in line_candidates:
+            if not (0.025 <= y <= 0.76):
+                continue
+            if not (2 <= len(txt) <= 110):
+                continue
+            if len(txt.split()) > max(len(title_tokens) + 5, 11):
+                continue
+            key = heading_key(txt)
+            if not key:
+                continue
+            toks = key.split()
+            compact = key.replace(" ", "")
+            matched = sum(
+                1 for t in title_tokens
+                if t in toks or (len(t) >= 4 and t in compact)
+            )
+            coverage = matched / len(title_tokens)
+            ratio = SequenceMatcher(
+                None, title_key.replace(" ", ""), compact
+            ).ratio()
+            if coverage < 0.75 or ratio < 0.68:
+                continue
+            extra = max(0, len(toks) - len(title_tokens) - 1)
+            score = (
+                coverage
+                + ratio
+                - 1.4 * max(0.0, y - 0.35)
+                - 0.06 * extra
+            )
+            if best is None or score > best[0] + 1e-9:
+                best = (score, y, txt)
+    return best
+
+
+def _refine_structured_resolution(rows, resolved, views, records, features, toc_pages):
+    """Anchor a structured TOC against verified PART/EXECUTIVE/APPENDIX
+    headings, then resolve children only inside their structural range and
+    only to heading-like occurrences."""
+    major = [
+        row for row in (major_heading_outline(records, features, views) or [])
+        if 1 <= row[2] <= len(records) and row[2] not in toc_pages
+    ]
+    if len(major) < 2:
+        return resolved
+    anchor_for_row: dict[int, int] = {}
+    used_rows = set()
+    for _lvl, mtitle, mpage in major:
+        mkey = heading_key(mtitle).replace(" ", "")
+        if not mkey:
+            continue
+        best = None
+        for i, row in enumerate(rows):
+            if i in used_rows:
+                continue
+            rkey = heading_key(row.title).replace(" ", "")
+            if not rkey:
+                continue
+            ratio = SequenceMatcher(None, mkey, rkey).ratio()
+            contained = (
+                len(rkey) >= 8 and len(mkey) >= 8
+                and (rkey in mkey or mkey in rkey)
+            )
+            if ratio >= 0.82 or contained:
+                score = ratio + (0.15 if contained else 0.0)
+                if best is None or score > best[0]:
+                    best = (score, i)
+        if best is not None:
+            anchor_for_row[best[1]] = mpage
+            used_rows.add(best[1])
+    if len(anchor_for_row) < 2:
+        return resolved
+    # A TOC row order must map to a non-decreasing page sequence. Drop any
+    # contradictory anchor rather than creating an inverted (empty) range.
+    monotonic_anchors = {}
+    last_anchor_page = 0
+    for idx in sorted(anchor_for_row):
+        page = anchor_for_row[idx]
+        if page < last_anchor_page:
+            continue
+        monotonic_anchors[idx] = page
+        last_anchor_page = page
+    anchor_for_row = monotonic_anchors
+    if len(anchor_for_row) < 2:
+        return resolved
+    anchor_indexes = sorted(anchor_for_row)
+    dest_by_row = {id(row): dest for row, dest in resolved}
+    out = []
+    for i, row in enumerate(rows):
+        lo_i = max((a for a in anchor_indexes if a <= i), default=None)
+        hi_i = min((a for a in anchor_indexes if a >= i), default=None)
+        lo = anchor_for_row[lo_i] if lo_i is not None else 1
+        hi = anchor_for_row[hi_i] if hi_i is not None else len(records)
+        if i in anchor_for_row:
+            dest = anchor_for_row[i]
+        else:
+            dest = dest_by_row.get(id(row))
+            if dest is not None and (
+                not (lo <= dest <= hi) or dest in toc_pages
+            ):
+                dest = None
+            best_score = None
+            if dest is not None:
+                existing_hit = _heading_match_on_page(row.title, views, dest)
+                if existing_hit is not None:
+                    best_score = existing_hit[0]
+            for p in range(max(1, lo), min(len(records), hi) + 1):
+                if p in toc_pages or p == dest:
+                    continue
+                hit = _heading_match_on_page(row.title, views, p)
+                if hit is None:
+                    continue
+                # Equal scores keep an already verified destination; when
+                # there is none, the earlier page in the structural range wins.
+                if best_score is None or hit[0] > best_score + 1e-9:
+                    dest = p
+                    best_score = hit[0]
+        if dest is not None and dest not in toc_pages:
+            out.append((row, dest))
+    return out
+
+
 def extract_structured(doc: dict):
     views = page_views(doc["records"])
     toc_pages, rows = parse_structured_toc(views)
@@ -1843,6 +2247,9 @@ def extract_structured(doc: dict):
     toc_set = {p for p, _ in toc_pages}
     index = PageIndex(doc["records"], doc["features"], views, toc_set)
     resolved = resolve_rows(rows, index, toc_set)
+    resolved = _refine_structured_resolution(
+        rows, resolved, views, doc["records"], doc["features"], toc_set
+    )
     outline = build_outline(resolved, toc_pages=sorted(toc_set))
     return {
         "views": views, "toc_pages": toc_pages, "rows": rows, "index": index,

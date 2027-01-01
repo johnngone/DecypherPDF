@@ -37,6 +37,7 @@ import re
 import time
 
 from . import bookmark_validate as V
+from .assistant import Cancelled
 from .bookmark_provider import ProviderClient, extract_json
 
 OP_ALIASES = {
@@ -283,7 +284,10 @@ class PatchOnlyAgent:
         timeout: float = 240.0,
         progress=None,
         provider=None,
+        cancel=None,
+        started_at: float | None = None,
     ):
+        self.t0 = float(started_at) if started_at is not None else time.monotonic()
         self.title = str(title or "")
         self.saved = saved
         self.db = db
@@ -293,6 +297,8 @@ class PatchOnlyAgent:
         self.max_rounds = max(0, int(max_rounds))
         self.timeout = float(timeout)
         self.progress = progress
+        self.cancel = cancel
+        self._cancelled = False
 
         raw_lines = list(lines or [])
         self.n = max(0, int(pages)) if pages is not None else len(raw_lines)
@@ -340,7 +346,6 @@ class PatchOnlyAgent:
         self.rounds_log: list[dict] = []
         self.accepted_log: list[dict] = []
         self.rejected_log: list[dict] = []
-        self.t0 = time.monotonic()
 
     # ------------------------------------------------------------------ logging/budget
     def _emit_progress(self, text: str) -> None:
@@ -351,13 +356,35 @@ class PatchOnlyAgent:
         except Exception:  # noqa: BLE001 - progress callbacks must never break the run
             pass
 
+    def _check_cancel(self) -> None:
+        if self.cancel is None:
+            return
+        try:
+            self.cancel()
+        except BaseException:
+            self._cancelled = True
+            raise
+
+    def _remaining_seconds(self) -> float:
+        return max(0.0, self.max_seconds - (time.monotonic() - self.t0))
+
+    def _sync_provider(self, prov) -> None:
+        deadline = self.t0 + self.max_seconds
+        for name, value in (("deadline", deadline), ("cancel", self._check_cancel)):
+            try:
+                setattr(prov, name, value)
+            except Exception:  # noqa: BLE001 - third-party/fake provider objects may be immutable
+                pass
+
     def _get_provider(self):
         if self.provider is not None:
+            self._sync_provider(self.provider)
             return self.provider
         if not self._provider_init_tried:
             self._provider_init_tried = True
             try:
                 self.provider = ProviderClient(self.saved, self.db, self.job, timeout=self.timeout, max_retries=1)
+                self._sync_provider(self.provider)
             except Exception as exc:  # noqa: BLE001 - classified failure, keep seed outline
                 self._provider_init_error = f"provider_init_failed:{type(exc).__name__}"
                 self.provider = None
@@ -368,9 +395,10 @@ class PatchOnlyAgent:
         return max(self.calls, _stat_int(stats, "calls", "total_calls", "requests"))
 
     def _budget_ok(self) -> bool:
+        self._check_cancel()
         if self._provider_calls() >= self.max_calls:
             return False
-        if time.monotonic() - self.t0 >= self.max_seconds:
+        if self._remaining_seconds() <= 0:
             return False
         return True
 
@@ -378,15 +406,35 @@ class PatchOnlyAgent:
         return max(0, self.max_calls - self._provider_calls())
 
     def _chat(self, messages: list[dict], tag: str) -> dict:
-        """One provider call; never raises, returns a normalised result dict."""
+        """One provider call; never raises except for cancellation."""
+        self._check_cancel()
         prov = self._get_provider()
         if prov is None:
             return {"ok": False, "content": "", "error": self._provider_init_error or "provider_unavailable", "elapsed": 0.0}
+        remaining = self._remaining_seconds()
+        if remaining <= 0:
+            return {
+                "ok": False,
+                "content": "",
+                "error": "deadline_exhausted",
+                "error_kind": "timeout",
+                "elapsed": 0.0,
+            }
         self.calls += 1
         try:
-            r = prov.chat(messages, tag=tag, fmt="json", timeout=self.timeout)
+            r = prov.chat(
+                messages,
+                tag=tag,
+                fmt="json",
+                timeout=max(0.0, min(self.timeout, remaining)),
+            )
+        except Cancelled:
+            raise
         except Exception as exc:  # noqa: BLE001 - provider failure must leave outline untouched
+            if self._cancelled or isinstance(exc, Cancelled):
+                raise
             return {"ok": False, "content": "", "error": f"exception:{type(exc).__name__}", "elapsed": 0.0}
+        self._check_cancel()
         if not isinstance(r, dict):
             return {"ok": False, "content": "", "error": "bad_provider_response", "elapsed": 0.0}
         return r
@@ -1060,6 +1108,7 @@ class PatchOnlyAgent:
         """One bounded focused pass asking only for missing major entries / chapter-prefix renames."""
         rejected_text = ""
         for attempt in range(3):
+            self._check_cancel()
             if not self._budget_ok():
                 return "budget_exhausted"
             rows_text = self.rows_compact_block()
@@ -1141,6 +1190,7 @@ class PatchOnlyAgent:
         prev_reject_sig = None
         stop_reason = "max_rounds"
         for rnd in range(self.max_rounds):
+            self._check_cancel()
             if not self._budget_ok():
                 stop_reason = "budget_exhausted"
                 break
@@ -1260,14 +1310,19 @@ class PatchOnlyAgent:
 
     def run(self) -> dict:
         """Run the bounded patch-only editing loop and return a compact result dict."""
-        self.t0 = time.monotonic()
         self.rounds_log = []
         self.accepted_log = []
         self.rejected_log = []
+        self._cancelled = False
         seed_outline = self._seed_outline()
         try:
+            self._check_cancel()
             stop_reason = self._run_core()
+        except Cancelled:
+            raise
         except Exception as exc:  # noqa: BLE001 - never break the caller; fall back to the seed outline
+            if self._cancelled or isinstance(exc, Cancelled):
+                raise
             self.accepted_log = []
             self.rejected_log = []
             return self._finish(seed_outline, f"internal_error:{type(exc).__name__}", ok=False, fallback=True)
@@ -1288,6 +1343,7 @@ def run_patch_only(
     max_rounds: int = 5,
     timeout: float = 240.0,
     progress=None,
+    cancel=None,
 ) -> dict:
     """Run the patch-only bookmark editor in memory and return its result dict.
 
@@ -1295,7 +1351,10 @@ def run_patch_only(
     (one per page) of text-line dicts ``{text, x0, y0, x1, y1, size, bold}``;
     ``pages`` is the page count and ``title`` the document title. Provider
     credentials/config come from ``saved``/``db``/``job`` via ``ProviderClient``.
+    ``progress`` is a best-effort UI callback; ``cancel`` is a checkpoint
+    callback whose exceptions (for example worker cancellation) propagate.
     """
+    started = time.monotonic()
     try:
         agent = PatchOnlyAgent(
             seed_outline=seed_outline,
@@ -1310,7 +1369,11 @@ def run_patch_only(
             max_rounds=max_rounds,
             timeout=timeout,
             progress=progress,
+            cancel=cancel,
+            started_at=started,
         )
+    except Cancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 - defensive fallback to the seed outline
         return _fallback_result(seed_outline, f"internal_error:{type(exc).__name__}")
     return agent.run()

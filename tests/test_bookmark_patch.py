@@ -543,6 +543,167 @@ def test_internal_error_falls_back_to_seed_outline(install_provider, monkeypatch
     assert result["rounds"] == []
 
 
+def test_transient_provider_error_stops_with_transient_reason(install_provider):
+    provider = install_provider([_fail("rate limit", "transient")])
+    seed = _base_seed()
+    result = _run(seed, _doc_pages(), provider)
+    assert result["outline"] == seed
+    assert result["stop_reason"] == "provider_error:transient+add_scan:skipped_provider_error"
+    assert len(provider.calls) == 1
+
+
+def test_cancel_before_call_propagates_without_provider(install_provider):
+    from folderocr import assistant
+
+    provider = install_provider([])
+
+    def cancel():
+        raise assistant.Cancelled("stop now")
+
+    with pytest.raises(assistant.Cancelled, match="stop now"):
+        _run(_base_seed(), _doc_pages(), provider, cancel=cancel)
+    assert provider.calls == []
+
+
+def test_cancel_after_provider_response_propagates_before_apply(install_provider):
+    from folderocr import assistant
+
+    provider = install_provider(
+        [_ok_json({"patches": [{"op": "add", "title": "Fuel System", "level": 1, "page": 4, "reason": "missing"}]})]
+    )
+    flag = {"cancel": False}
+    original = provider.chat
+
+    def chat(*args, **kwargs):
+        result = original(*args, **kwargs)
+        flag["cancel"] = True
+        return result
+
+    provider.chat = chat
+
+    def cancel():
+        if flag["cancel"]:
+            raise assistant.Cancelled("cancelled after response")
+
+    with pytest.raises(assistant.Cancelled, match="cancelled after response"):
+        _run(_base_seed(), _doc_pages(), provider, cancel=cancel)
+    assert len(provider.calls) == 1
+
+
+def test_progress_exception_is_non_fatal_but_cancel_is_not(install_provider):
+    from folderocr import assistant
+
+    provider = install_provider([_ok_json({"patches": []}), _ok_json({"patches": []})])
+    seed = _base_seed()
+
+    def noisy_progress(_message):
+        raise assistant.Cancelled("progress UI failed")
+
+    result = _run(seed, _doc_pages(), provider, progress=noisy_progress)
+    assert result["outline"] == seed
+    assert result["ok"] is True
+
+
+def test_patch_timeout_uses_remaining_wall_clock_budget(install_provider, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(bp.time, "monotonic", lambda: now[0])
+    provider = install_provider([_fail("timed out", "timeout")])
+    original = provider.chat
+
+    def chat(*args, **kwargs):
+        result = original(*args, **kwargs)
+        now[0] += 11.0
+        return result
+
+    provider.chat = chat
+    seed = _base_seed()
+    result = _run(seed, _doc_pages(), provider, max_seconds=10.0, timeout=30.0)
+    assert result["outline"] == seed
+    assert len(provider.calls) == 1
+    assert 0 < provider.calls[0]["timeout"] <= 10.0
+    assert result["budget_exhausted"] is True
+
+
+def test_patch_real_provider_no_retry_after_deadline_exhausted(monkeypatch):
+    from folderocr import assistant
+
+    now = [100.0]
+    monkeypatch.setattr(bp.time, "monotonic", lambda: now[0])
+    calls = []
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        calls.append(timeout)
+        now[0] += 5.0
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    seed = _base_seed()
+    result = bp.run_patch_only(
+        seed_outline=seed,
+        lines=_doc_pages(),
+        pages=5,
+        title="Motor Maintenance Manual",
+        saved={
+            "config": {
+                "mode": "local",
+                "allow_http": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+                "automatic": True,
+            }
+        },
+        db=None,
+        job={"id": "patch-deadline"},
+        max_calls=4,
+        max_seconds=5.0,
+        max_rounds=2,
+        timeout=30.0,
+    )
+    assert result["outline"] == seed
+    assert calls == [5.0]
+    assert result["stop_reason"].startswith("provider_error:timeout")
+
+
+def test_patch_gpu_busy_keeps_seed_outline(monkeypatch):
+    from folderocr import assistant
+
+    monkeypatch.setattr(
+        assistant,
+        "request",
+        lambda *args, **kwargs: pytest.fail("GPU busy must not call provider"),
+    )
+
+    class BusyDB:
+        def jobs(self, states=None, limit=200):
+            return [{"id": "ocr", "state": "processing", "actual_device": "gpu"}]
+
+    seed = _base_seed()
+    result = bp.run_patch_only(
+        seed_outline=seed,
+        lines=_doc_pages(),
+        pages=5,
+        title="Motor Maintenance Manual",
+        saved={
+            "config": {
+                "mode": "local",
+                "allow_http": True,
+                "url": "http://localhost:11434/v1",
+                "model": "qwen3.5:9b",
+                "automatic": True,
+            }
+        },
+        db=BusyDB(),
+        job={"id": "verify"},
+        max_calls=4,
+        max_seconds=60.0,
+        max_rounds=2,
+        timeout=10.0,
+    )
+    assert result["outline"] == seed
+    assert result["stop_reason"].startswith("provider_error:permanent")
+    assert result["stats"]["calls"] == 1
+
+
 def test_normalize_op_aliases_and_fields():
     rename = bp.normalize_op({"op": "retitle", "target_id": "5", "new_title": "  Trouble   Shooting... "})
     assert rename["op"] == "rename"

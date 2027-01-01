@@ -90,6 +90,62 @@ def test_validate_page_rejects_unrelated_page():
     assert ok is False
 
 
+def test_validate_page_rejects_low_table_label_and_contents_listing():
+    # A section-like label near the bottom of the page is a table sub-label,
+    # not a section start (doc 46's p69 regression).
+    low_label_page = [
+        line("Body prose discusses the test setup and results in this section.", 0.15, x1=0.9),
+        line("II. Revenue service tests", 0.75, x1=0.45),
+    ]
+    ok, ev = V.validate_page(low_label_page, "Revenue service test", strict=True)
+    assert ok is False
+    assert ev["head_score"] >= 0.9  # the text is there, but its position is wrong
+    assert V.lenient_destination(low_label_page, "Revenue service test", ev) is False
+
+    # A page containing a real heading plus a large table below must still
+    # accept the heading (doc 46's p25 regression).
+    table_heavy = [
+        line("ENERGY", 0.095, size=11.3, x1=0.2),
+        line("Revenue service test", 0.277, size=9.3, x1=0.3),
+    ]
+    table_heavy += [
+        line("Column heading", 0.60 + (i % 30) * 0.008, x0=0.1 + (i // 30) * 0.2, x1=0.25)
+        for i in range(120)
+    ]
+    ok, ev = V.validate_page(table_heavy, "Revenue service test", strict=True)
+    assert ok is True
+    assert ev["table_like"] is True
+    assert ev["head_y"] == pytest.approx(0.277)
+
+    mid_label_table = [
+        line("II. Revenue service tests", 0.42, x1=0.5),
+    ] + [
+        line("Column heading", 0.55 + (i % 30) * 0.008, x0=0.1 + (i // 30) * 0.2, x1=0.25)
+        for i in range(120)
+    ]
+    assert V.validate_page(mid_label_table, "Revenue service test", strict=True)[0] is False
+
+    # Genuine lower-page headings remain valid when the title matches exactly.
+    lower_heading = [
+        line("Body prose above the heading.", 0.2, x1=0.9),
+        line("Report Organization", 0.79, size=9.2, x1=0.4),
+    ]
+    assert V.validate_page(lower_heading, "Report Organization", strict=True)[0] is True
+    lower_numbered = [
+        line("Body prose above the heading.", 0.2, x1=0.9),
+        line("3. Propulsion auxiliary loads", 0.74, size=9.2, x1=0.5),
+    ]
+    assert V.validate_page(lower_numbered, "Propulsion auxiliary loads", strict=True)[0] is True
+
+    index_page = [
+        line("INDEX", 0.10, size=18.0, bold=True, x1=0.25),
+        line("Motor", 0.28, x0=0.15, x1=0.30),
+        line("Control", 0.32, x0=0.15, x1=0.32),
+    ]
+    assert V.validate_page(index_page, "Motor", strict=True)[0] is False
+    assert V.validate_page(index_page, "Index", strict=True)[0] is True
+
+
 def test_validate_destination_accept_reject_rules():
     pages = [
         [
@@ -573,6 +629,125 @@ def test_classify_error_kinds():
     assert classify_error(assistant.ProviderError("bad request", status=400)) == "permanent"
     assert classify_error(assistant.SpendingLimit("Assistant budget reached")) == "permanent"
     assert classify_error(ValueError("Unexpected provider response")) == "permanent"
+
+
+class _BusyDB:
+    def jobs(self, states=None, limit=200):
+        return [{"id": "ocr-job", "state": "processing", "actual_device": "gpu"}]
+
+
+def test_provider_client_local_gpu_busy_is_permanent_no_retry(monkeypatch):
+    calls = []
+    monkeypatch.setattr(assistant, "request", lambda *args, **kwargs: calls.append((args, kwargs)))
+    client = ProviderClient(local_saved(), _BusyDB(), {"id": "verify-job"}, timeout=10.0, max_retries=2)
+    result = client.chat([{"role": "user", "content": "hello"}])
+    assert result["ok"] is False
+    assert result["error_kind"] == "permanent"
+    assert "GPU busy" in result["error"]
+    assert calls == []
+    assert client.stats.calls == 1
+    assert client.stats.failed_calls == 1
+    assert client.stats.timeouts == 0
+
+
+def test_gpu_guard_blocks_same_processing_job_and_does_not_use_default_200_limit():
+    class DB:
+        def jobs(self, states=None, limit=200):
+            assert states == {"processing"}
+            assert limit > 200
+            return [{"id": "same-job", "state": "processing", "actual_device": "gpu"}]
+
+    config = type("Config", (), {"mode": "local"})()
+    with pytest.raises(assistant.LocalGpuBusy):
+        assistant._ensure_local_gpu_available(config, DB(), {"id": "same-job"})
+    cloud = type("Config", (), {"mode": "cloud"})()
+    assistant._ensure_local_gpu_available(cloud, DB(), {"id": "same-job"})
+
+
+def test_classify_error_gpu_busy_is_permanent():
+    assert classify_error(assistant.LocalGpuBusy("GPU busy with OCR. Retry after processing.")) == "permanent"
+    assert classify_error(ValueError("GPU busy with OCR. Retry after processing.")) == "permanent"
+
+
+def test_provider_client_uses_remaining_deadline_for_retry(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(bookmark_provider.time, "monotonic", lambda: now[0])
+    calls = []
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        calls.append(timeout)
+        if len(calls) == 1:
+            now[0] += 5.0
+            raise assistant.ProviderError("rate limit", status=429)
+        return {"role": "assistant", "content": "ok"}, {"input": 1, "output": 2, "cost": 0.0, "estimated": False}
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    client = ProviderClient(local_saved(), None, None, timeout=10.0, max_retries=1)
+    result = client.chat(
+        [{"role": "user", "content": "hello"}],
+        timeout=10.0,
+        deadline=112.0,
+    )
+    assert result["ok"] is True
+    assert result["content"] == "ok"
+    assert calls == [10.0, 7.0]
+
+
+def test_provider_client_no_retry_when_deadline_exhausted(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(bookmark_provider.time, "monotonic", lambda: now[0])
+    calls = []
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        calls.append(timeout)
+        now[0] += 8.0
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    client = ProviderClient(local_saved(), None, None, timeout=10.0, max_retries=2, deadline=108.0)
+    result = client.chat([{"role": "user", "content": "hello"}])
+    assert result["ok"] is False
+    assert result["error_kind"] == "timeout"
+    assert "deadline" in result["error"]
+    assert calls == [8.0]
+    assert client.stats.calls == 1
+    assert client.stats.failed_calls == 1
+
+
+def test_provider_client_cancel_propagates_before_retry(monkeypatch):
+    calls = []
+    cancel_calls = []
+
+    def fake_chat(saved, db, job, payload, input_estimate, *, timeout=None):
+        calls.append(timeout)
+        raise ConnectionResetError("connection reset by peer")
+
+    def cancel():
+        cancel_calls.append(1)
+        if len(cancel_calls) >= 2:
+            raise assistant.Cancelled("cancelled")
+
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake_chat)
+    client = ProviderClient(local_saved(), None, None, max_retries=2)
+    with pytest.raises(assistant.Cancelled, match="cancelled"):
+        client.chat([{"role": "user", "content": "hello"}], cancel=cancel)
+    assert len(calls) == 1
+    assert len(cancel_calls) == 2
+
+
+def test_provider_client_preserves_transient_error_kind_after_retries(monkeypatch):
+    fake, calls = make_sequence_fake(
+        [
+            assistant.ProviderError("rate limit", status=429),
+            assistant.ProviderError("rate limit", status=429),
+        ]
+    )
+    monkeypatch.setattr(assistant, "chat_bookmark_response", fake)
+    client = ProviderClient(local_saved(), None, None, max_retries=1)
+    result = client.chat([{"role": "user", "content": "hello"}])
+    assert result["ok"] is False
+    assert result["error_kind"] == "transient"
+    assert len(calls) == 2
 
 
 def test_provider_stats_defaults_and_to_dict():

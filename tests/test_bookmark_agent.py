@@ -713,6 +713,84 @@ def test_local_bookmark_request_respects_gpu_busy_guard(paths, db, monkeypatch):
     assert "GPU busy with OCR" in result["message"]
 
 
+def test_shared_bookmark_response_functions_enforce_gpu_busy_guard(paths, db, monkeypatch):
+    assistant.configure(
+        paths,
+        assistant.Setup(
+            config=assistant.Assistant(
+                mode="local",
+                url="http://localhost:11434/v1",
+                model="qwen3.5:9b",
+                allow_http=True,
+                automatic=True,
+            )
+        ),
+    )
+    source = make_pdf(paths.input / "shared-busy.pdf")
+    busy = db.enqueue(source, source.name, fingerprint(source))
+    db.update(busy["id"], state="processing", actual_device="gpu")
+    saved = assistant.load(paths)
+    calls = []
+    monkeypatch.setattr(assistant, "request", lambda *args, **kwargs: calls.append((args, kwargs)))
+    chat_payload = {
+        "model": "qwen3.5:9b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16,
+    }
+    responses_payload = {"model": "qwen3.5:9b", "input": [], "max_output_tokens": 16}
+    with pytest.raises(assistant.LocalGpuBusy, match="GPU busy with OCR"):
+        assistant.chat_bookmark_response(saved, db, {"id": "current-verifying"}, chat_payload, 10)
+    with pytest.raises(assistant.LocalGpuBusy, match="GPU busy with OCR"):
+        assistant.openai_bookmark_response(saved, db, {"id": "current-verifying"}, responses_payload, 10)
+    assert calls == []
+
+    cloud_saved = {
+        "config": {
+            "mode": "cloud",
+            "url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "automatic": True,
+        },
+        "key": "sk-test-key-12345",
+    }
+
+    def fake_request(saved_arg, route, payload, timeout=None):
+        calls.append((route, payload))
+        if route == "chat/completions":
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            }
+        return {
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+            ],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        }
+
+    monkeypatch.setattr(assistant, "request", fake_request)
+    message, _used = assistant.chat_bookmark_response(
+        cloud_saved, db, {"id": "cloud-chat-job"}, chat_payload, 10
+    )
+    assert message["content"] == "ok"
+    response, _used = assistant.openai_bookmark_response(
+        cloud_saved, db, {"id": "cloud-sol-job"}, responses_payload, 10
+    )
+    assert response["status"] == "completed"
+    assert len(calls) == 2
+
+    # The job itself is verifying, not processing, so local mode is allowed.
+    db.update(busy["id"], state="verifying")
+    message, _used = assistant.chat_bookmark_response(saved, db, busy, chat_payload, 10)
+    assert message["content"] == "ok"
+    response, _used = assistant.openai_bookmark_response(
+        saved, db, busy, responses_payload, 10
+    )
+    assert response["status"] == "completed"
+    assert len(calls) == 4
+
+
 def test_chat_provider_uses_shared_agent_skip_decision(paths, db, monkeypatch):
     assistant.configure(
         paths,
