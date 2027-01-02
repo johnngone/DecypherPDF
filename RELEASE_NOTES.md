@@ -1,3 +1,9 @@
+# DecypherPDF 0.7.8
+
+- Preserve repeated printed TOC titles when each occurrence is backed by its own printed contents row, a distinct printed folio, and a verified destination heading.
+- Keep deduping same-title/same-page entries and body-heading duplicates; ignore rejected model rows, index pages, and contents-listing matches when verifying printed occurrences.
+- Add regression tests for repeated titles, near-title conflicts, multiple occurrences, untrusted-tree behavior, and multiline heading validation.
+
 # DecypherPDF 0.7.7
 
 - Build printed bookmark hierarchy from reliable TOC indentation, carry stable row and parent ordinals through hybrid extraction, and emit trusted rows in printed order so child bookmarks cannot change parents after page sorting.
