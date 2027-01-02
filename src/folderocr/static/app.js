@@ -185,11 +185,9 @@ async function statusInfo() {
   profile = sys.profiles.smart;
   const health = $("health");
   health.textContent = sys.health.ok
-    ? (config.paused ? "Paused" : "Ready") +
-      "  ·  " +
-      { offline: "AI off", local: "Local AI", cloud: "Cloud AI" }[
-        assistant.config.mode
-      ]
+    ? config.paused
+      ? "Paused"
+      : "Ready"
     : "Check system";
   health.classList.remove("ok", "idle", "bad");
   health.classList.add(!sys.health.ok ? "bad" : config.paused ? "idle" : "ok");
