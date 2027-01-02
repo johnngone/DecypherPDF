@@ -637,6 +637,11 @@ def clean_printed(s) -> str:
     return s
 
 
+def _folio_label(s) -> str:
+    s = clean_printed(s or "")
+    return s.strip(" .").lower()
+
+
 def parse_scout_json(j, chunk: list[int]) -> dict:
     """Normalise varied scout JSON shapes into page lists within chunk."""
     out = {"toc_or_index": [], "section_start": [], "figure_or_blank": []}
@@ -944,6 +949,84 @@ class HybridAgent:
             if len(variants) == 1:
                 unique[nt] = entries[0]
         return by_key, unique
+
+    def _printed_contents_occurrences(self, excluded_ids=None) -> dict[str, list[tuple[str, tuple]]]:
+        """Printed folio occurrences per title from structured and model contents rows."""
+        excluded = set(excluded_ids or ())
+        out: dict[str, list[tuple[str, tuple]]] = defaultdict(list)
+        for i, row in enumerate((self.prep.get("structured") or {}).get("rows") or []):
+            folio = _folio_label(row.get("folio"))
+            nt = V.norm_title(row.get("title") or "")
+            if nt and folio:
+                out[nt].append((folio, ("s", i)))
+        toc = self._cache.get("toc_extract")
+        if not isinstance(toc, dict):
+            return out
+        for page in toc.get("pages") or []:
+            if page.get("list_kind") != "contents":
+                continue
+            page_no = _as_int(page.get("page"))
+            if page_no is None:
+                continue
+            for ri, row in enumerate(page.get("rows") or []):
+                ident = ("m", page_no, ri)
+                if ident in excluded:
+                    continue
+                folio = _folio_label(row.get("printed_page"))
+                nt = V.norm_title(row.get("title") or "")
+                if nt and folio:
+                    out[nt].append((folio, ident))
+        return out
+
+    def _printed_contents_folios(self, excluded_ids=None) -> dict[str, set[str]]:
+        """Distinct printed folio labels per title across structured and model contents rows."""
+        return {
+            nt: {folio for folio, _ident in entries}
+            for nt, entries in self._printed_contents_occurrences(excluded_ids).items()
+        }
+
+    def _printed_row_id(self, row):
+        """Match a resolved TOC row to its cached contents-page row, if any."""
+        src_page = _as_int(row.get("src_page"))
+        ri = _as_int(row.get("ri"))
+        if src_page is None or ri is None:
+            return None
+        toc = self._cache.get("toc_extract")
+        if not isinstance(toc, dict):
+            return None
+        nt = V.norm_title(row.get("title") or "")
+        folio = _folio_label(row.get("printed_page") or row.get("folio") or "")
+        if not nt or not folio:
+            return None
+        for page in toc.get("pages") or []:
+            if page.get("list_kind") != "contents" or _as_int(page.get("page")) != src_page:
+                continue
+            rows = page.get("rows") or []
+            if not (0 <= ri < len(rows)):
+                return None
+            cached = rows[ri]
+            if (
+                V.norm_title(cached.get("title") or "") == nt
+                and _folio_label(cached.get("printed_page")) == folio
+            ):
+                return ("m", src_page, ri)
+            return None
+        return None
+
+    def _row_heading_ok(self, row) -> bool:
+        page = _as_int(row.get("page"))
+        title = str(row.get("title") or "")
+        if page is None or not (1 <= page <= self.n) or not title:
+            return False
+        ok, _ev = V.validate_page(self.flines[page - 1], title, strict=True)
+        if ok:
+            return True
+        ok, ev = self._multiline_heading_evidence(page, title)
+        if ok and V._is_contents_listing_page(self.flines[page - 1], ev.get("head_x")):
+            nt = V.norm_text(title)
+            if not any(word in nt for word in ("index", "contents")):
+                ok = False
+        return bool(ok)
 
     def _printed_page_has_heading(self, title, page) -> bool:
         if not (1 <= int(page) <= self.n):
@@ -2383,18 +2466,78 @@ class HybridAgent:
                     })
                     b["title"] = nr["title"]
         # new rows vs base by title only (conflict: same title, different page)
+        excluded_printed: set[tuple] = set()
+        for r in res.get("new_rejected") or []:
+            ident = self._printed_row_id(r)
+            if ident is not None:
+                excluded_printed.add(ident)
+        printed_occ = (
+            self._printed_contents_occurrences(excluded_printed)
+            if self.printed_tree_trusted
+            else {}
+        )
+        linked: dict[str, int] = defaultdict(int)
+        taken: dict[str, set[str]] = defaultdict(set)
+        for b in base:
+            nt_b = V.norm_title(b.get("title") or "")
+            if not nt_b:
+                continue
+            linked[nt_b] += 1
+            pid = b.get("printed_id")
+            node = self.printed_tree_nodes.get(pid) if pid is not None else None
+            folio_b = _folio_label((node or {}).get("folio"))
+            if folio_b:
+                taken[nt_b].add(folio_b)
+        kept: dict[str, int] = defaultdict(int)
+        near_taken: set[tuple[str, str]] = set()
         remaining = []
         for k, row in enumerate(new_acc):
             if k in consumed:
                 continue
+            nt = V.norm_title(row.get("title") or "")
+            folio = _folio_label(row.get("printed_page") or "")
+            row_ident = self._printed_row_id(row) if self.printed_tree_trusted else None
+            printed_row = row_ident is not None and bool(folio)
+            occ = printed_occ.get(nt) or []
+            row_folios = {f for f, _ident in occ}
+            other_folios = {f for f, ident in occ if ident != row_ident}
+            row_ok_cache = None
+
+            def row_ok():
+                nonlocal row_ok_cache
+                if row_ok_cache is None:
+                    row_ok_cache = self._row_heading_ok(row)
+                return row_ok_cache
+
             dup = False
+            near_keys: list[tuple[str, str]] = []
             for b in base:
                 sim = V.title_sim(row["title"], b["title"])
-                if sim >= 0.88:
-                    if int(b["page"]) == int(row["page"]):
-                        dup = True
-                        break
-                    # same title different page: prefer existing validated bookmark, log conflict
+                if sim < 0.88:
+                    continue
+                if int(b["page"]) == int(row["page"]):
+                    dup = True
+                    break
+                nt_b = V.norm_title(b.get("title") or "")
+                pid = b.get("printed_id")
+                node = self.printed_tree_nodes.get(pid) if pid is not None else None
+                base_folio = _folio_label((node or {}).get("folio"))
+                if nt != nt_b:
+                    # Similar wording is not a duplicate when its own printed
+                    # TOC row, a distinct folio from the existing row, and its
+                    # destination heading verify it.
+                    near_key = (nt_b, folio)
+                    if (
+                        self.printed_tree_trusted
+                        and printed_row
+                        and folio in row_folios
+                        and base_folio
+                        and base_folio != folio
+                        and near_key not in near_taken
+                        and row_ok()
+                    ):
+                        near_keys.append(near_key)
+                        continue
                     conflicts.append({
                         "title": row["title"], "new_page": row["page"],
                         "existing_title": b["title"], "existing_page": b["page"],
@@ -2402,8 +2545,33 @@ class HybridAgent:
                     })
                     dup = True
                     break
+                # Exact repeated title: allow only a separate printed occurrence
+                # with its own corroborated folio and verified destination heading.
+                if (
+                    self.printed_tree_trusted
+                    and printed_row
+                    and base_folio
+                    and folio in row_folios
+                    and base_folio in other_folios
+                    and linked[nt] + kept[nt] < len(row_folios)
+                    and folio not in taken[nt]
+                    and row_ok()
+                ):
+                    continue
+                conflicts.append({
+                    "title": row["title"], "new_page": row["page"],
+                    "existing_title": b["title"], "existing_page": b["page"],
+                    "reason": "same_title_different_page",
+                })
+                dup = True
+                break
             if dup:
                 continue
+            for key in near_keys:
+                near_taken.add(key)
+            kept[nt] += 1
+            if printed_row:
+                taken[nt].add(folio)
             remaining.append(row)
         # dedupe among remaining rows (same page & similar title -> keep first)
         rem_dedup = []

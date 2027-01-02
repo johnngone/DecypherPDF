@@ -725,6 +725,372 @@ def test_trusted_printed_tree_survives_hybrid_with_backward_page_step(monkeypatc
         doc.close()
 
 
+def test_printed_contents_folios_combines_structured_and_model_rows():
+    agent = object.__new__(hybrid.HybridAgent)
+    agent.prep = {
+        "structured": {
+            "rows": [
+                {"title": "Underfloor temperatures", "folio": "30"},
+                {"title": "Signal interference", "folio": "36"},
+                {"title": "Power", "folio": "p. 28"},
+                {"title": "Integer folio", "folio": 12},
+            ]
+        }
+    }
+    agent._cache = {
+        "toc_extract": {
+            "pages": [
+                {
+                    "page": 7,
+                    "list_kind": "contents",
+                    "rows": [
+                        {"title": "Underfloor temperatures", "printed_page": "9"},
+                        {"title": "Signal interference", "printed_page": "9"},
+                        {"title": "Power", "printed_page": "28"},
+                    ],
+                },
+                {
+                    "page": 8,
+                    "list_kind": "index",
+                    "rows": [
+                        {"title": "Signal interference", "printed_page": "99"},
+                    ],
+                },
+            ]
+        }
+    }
+    folios = hybrid.HybridAgent._printed_contents_folios(agent)
+    assert folios["underfloor temperatures"] == {"30", "9"}
+    assert folios["signal interference"] == {"36", "9"}
+    assert folios["power"] == {"28"}
+    assert folios["integer folio"] == {"12"}
+    excluded = hybrid.HybridAgent._printed_contents_folios(
+        agent, {("m", 7, 0), ("m", 7, 1)}
+    )
+    assert excluded["underfloor temperatures"] == {"30"}
+    assert excluded["signal interference"] == {"36"}
+    occurrences = hybrid.HybridAgent._printed_contents_occurrences(agent)
+    assert ("30", ("s", 0)) in occurrences["underfloor temperatures"]
+    assert ("9", ("m", 7, 0)) in occurrences["underfloor temperatures"]
+    assert ("99", ("m", 8, 0)) not in occurrences.get("signal interference", [])
+
+
+def test_stage_patch_keeps_repeated_printed_titles_but_rejects_duplicate_pages():
+    agent = object.__new__(hybrid.HybridAgent)
+    agent.n = 100
+    agent.review = False
+    agent.budget_exhausted = False
+    agent.progress = None
+    agent.stage_times = {}
+    agent.printed_tree_trusted = True
+    agent.printed_by_key = {}
+    agent.printed_by_title = {}
+    agent.printed_tree_row_ids = [5, 6, 0, 1, 2, 4, 3]
+    agent.prep = {
+        "v2_outline": [
+            [1, "INTRODUCTION", 12],
+            [2, "Overview of principal results", 20],
+            [1, "TEST DATA REPORT", 25],
+            [2, "Energy", 25],
+            [2, "Power", 67],
+            [2, "Underfloor temperatures", 72],
+            [2, "Signal interference", 92],
+        ],
+        "structured": {
+            "rows": [
+                {"row_id": 0, "title": "TEST DATA REPORT", "folio": "11"},
+                {"row_id": 1, "title": "Energy", "folio": "11"},
+                {"row_id": 2, "title": "Power", "folio": "28"},
+                {"row_id": 3, "title": "Signal interference", "folio": "36"},
+                {"row_id": 4, "title": "Underfloor temperatures", "folio": "30"},
+                {"row_id": 5, "title": "INTRODUCTION", "folio": ""},
+                {"row_id": 6, "title": "Overview of principal results", "folio": ""},
+            ]
+        },
+    }
+
+    def node(row_id, title, level, parent_id, page, folio):
+        return {
+            "row_id": row_id,
+            "title": title,
+            "level": level,
+            "parent_id": parent_id,
+            "resolved_page": page,
+            "folio": folio,
+        }
+
+    nodes = [
+        node(0, "TEST DATA REPORT", 1, None, 25, "11"),
+        node(1, "Energy", 2, 0, 25, "11"),
+        node(2, "Power", 2, 0, 67, "28"),
+        node(3, "Signal interference", 2, 0, 92, "36"),
+        node(4, "Underfloor temperatures", 2, 0, 72, "30"),
+        node(5, "INTRODUCTION", 1, None, 12, ""),
+        node(6, "Overview of principal results", 2, 5, 20, ""),
+    ]
+    agent.printed_tree_nodes = {n["row_id"]: n for n in nodes}
+    agent._cache = {
+        "toc_extract": {
+            "pages": [
+                {
+                    "page": 7,
+                    "list_kind": "contents",
+                    "rows": [
+                        {"title": "Operation on dead third rail", "printed_page": "8"},
+                        {"title": "Gyroscopic forces", "printed_page": "9"},
+                        {"title": "Signal interference", "printed_page": "9"},
+                        {"title": "Underfloor temperatures", "printed_page": "9"},
+                        {"title": "Interior and exterior sound levels", "printed_page": "34"},
+                        {"title": "Power", "printed_page": "28"},
+                        {"title": "Energy", "printed_page": "11"},
+                    ],
+                }
+            ]
+        }
+    }
+    agent._row_heading_ok = lambda row: True
+    new_rows = [
+        {"title": "Operation on dead third rail", "page": 22, "level": 3, "printed_page": "8", "src_page": 7, "ri": 0, "decision": "deterministic_single"},
+        {"title": "Gyroscopic forces", "page": 23, "level": 3, "printed_page": "9", "src_page": 7, "ri": 1, "decision": "deterministic_single"},
+        {"title": "Signal interference", "page": 23, "level": 3, "printed_page": "9", "src_page": 7, "ri": 2, "decision": "deterministic_single"},
+        {"title": "Underfloor temperatures", "page": 23, "level": 3, "printed_page": "9", "src_page": 7, "ri": 3, "decision": "deterministic_single"},
+        {"title": "Interior and exterior sound levels", "page": 90, "level": 2, "printed_page": "34", "src_page": 7, "ri": 4, "decision": "deterministic_single"},
+        {"title": "Power", "page": 70, "level": 2, "printed_page": "28", "src_page": 7, "ri": 5, "decision": "deterministic_single"},
+        {"title": "Energy", "page": 21, "level": 2, "printed_page": "11", "src_page": 7, "ri": 6, "decision": "deterministic_single"},
+    ]
+    v2_decisions = [
+        {"index": i, "action": "keep", "decision": "validated"} for i in range(7)
+    ]
+    agent.stage_resolve = lambda: {
+        "new_accepted": new_rows,
+        "new_rejected": [],
+        "v2_decisions": v2_decisions,
+    }
+    out = hybrid.HybridAgent.stage_patch(agent)
+    outline = out["outline"]
+    pairs = [(row[1], row[2], row[0]) for row in outline]
+    assert ("Operation on dead third rail", 22, 3) in pairs
+    assert ("Gyroscopic forces", 23, 3) in pairs
+    assert ("Signal interference", 23, 3) in pairs
+    assert ("Underfloor temperatures", 23, 3) in pairs
+    assert ("Underfloor temperatures", 72, 2) in pairs
+    assert ("Signal interference", 92, 2) in pairs
+    assert ("Interior and exterior sound levels", 90, 2) in pairs
+    assert not any(row[1] == "Power" and row[2] == 70 for row in outline)
+    assert not any(row[1] == "Energy" and row[2] == 21 for row in outline)
+    assert len(out["conflicts"]) == 2
+
+
+def _followup_patch_agent(
+    *,
+    toc_rows,
+    new_rows,
+    base_title="Underfloor temperatures",
+    base_page=72,
+    base_folio="30",
+    trusted=True,
+    row_ok=True,
+):
+    agent = object.__new__(hybrid.HybridAgent)
+    agent.n = 100
+    agent.review = False
+    agent.budget_exhausted = False
+    agent.progress = None
+    agent.stage_times = {}
+    agent.printed_tree_trusted = trusted
+    agent.printed_by_key = {}
+    agent.printed_by_title = {}
+    agent.printed_tree_row_ids = [0]
+    agent.prep = {
+        "v2_outline": [[2, base_title, base_page]],
+        "structured": {
+            "rows": [
+                {"row_id": 0, "title": base_title, "folio": base_folio}
+            ]
+        },
+    }
+    agent.printed_tree_nodes = {
+        0: {
+            "row_id": 0,
+            "title": base_title,
+            "level": 2,
+            "parent_id": None,
+            "resolved_page": base_page,
+            "folio": base_folio,
+        }
+    }
+    agent._cache = {
+        "toc_extract": {
+            "pages": [
+                {
+                    "page": 7,
+                    "list_kind": "contents",
+                    "rows": toc_rows,
+                }
+            ]
+        }
+    }
+    agent._row_heading_ok = lambda row: row_ok
+    agent.stage_resolve = lambda: {
+        "new_accepted": new_rows,
+        "new_rejected": [],
+        "v2_decisions": [{"index": 0, "action": "keep", "decision": "validated"}],
+    }
+    return agent
+
+
+def test_stage_patch_requires_verified_heading_and_fresh_folio_for_repeated_title():
+    def run(row_ok, toc_folios, new_page=23, base_folio="30", new_folio="9", trusted=True):
+        toc_rows = [
+            {"title": "Underfloor temperatures", "printed_page": f} for f in toc_folios
+        ]
+        ri = toc_folios.index(new_folio) if new_folio in toc_folios else 0
+        new_rows = [
+            {
+                "title": "Underfloor temperatures",
+                "page": new_page,
+                "level": 2,
+                "printed_page": new_folio,
+                "src_page": 7,
+                "ri": ri,
+                "decision": "deterministic_single",
+            }
+        ]
+        agent = _followup_patch_agent(
+            toc_rows=toc_rows,
+            new_rows=new_rows,
+            base_folio=base_folio,
+            trusted=trusted,
+            row_ok=row_ok,
+        )
+        return hybrid.HybridAgent.stage_patch(agent)
+
+    for out in [
+        run(False, ["30", "9"]),
+        run(True, ["30"], new_folio="77"),
+        run(True, ["30", "9"], new_folio="30"),
+        run(True, ["30", "9"], trusted=False),
+    ]:
+        assert len(out["outline"]) == 1
+        assert len(out["conflicts"]) == 1
+    # Same-title/same-page candidates are consumed as duplicates before conflicts.
+    duplicate_page = run(True, ["30", "9"], new_page=72)
+    assert len(duplicate_page["outline"]) == 1
+    assert duplicate_page["conflicts"] == []
+    accepted = run(True, ["30", "9"])
+    assert [(row[1], row[2]) for row in accepted["outline"]] == [
+        ("Underfloor temperatures", 23),
+        ("Underfloor temperatures", 72),
+    ]
+    assert accepted["conflicts"] == []
+
+
+def test_stage_patch_near_title_requires_own_printed_folio_and_distinct_base_folio():
+    base_title = "Interior and exterior sound levels Interior vibration"
+
+    def run(row_ok, printed_page, cache_folio):
+        toc_rows = [
+            {
+                "title": "Interior and exterior sound levels",
+                "printed_page": cache_folio,
+            }
+        ]
+        new_rows = [
+            {
+                "title": "Interior and exterior sound levels",
+                "page": 90,
+                "level": 2,
+                "printed_page": printed_page,
+                "src_page": 7,
+                "ri": 0,
+                "decision": "deterministic_single",
+            }
+        ]
+        agent = _followup_patch_agent(
+            toc_rows=toc_rows,
+            new_rows=new_rows,
+            base_title=base_title,
+            base_page=91,
+            base_folio="35",
+            row_ok=row_ok,
+        )
+        return hybrid.HybridAgent.stage_patch(agent)
+
+    accepted = run(True, "34", "34")
+    assert [(row[1], row[2]) for row in accepted["outline"]] == [
+        ("Interior and exterior sound levels", 90),
+        (base_title, 91),
+    ]
+    assert accepted["conflicts"] == []
+    for out in [
+        run(True, "35", "35"),
+        run(True, "77", "34"),
+        run(False, "34", "34"),
+    ]:
+        assert len(out["outline"]) == 1
+        assert len(out["conflicts"]) == 1
+
+
+def test_stage_patch_tracks_multiple_repeated_printed_occurrences():
+    toc_rows = [
+        {"title": "Underfloor temperatures", "printed_page": "30"},
+        {"title": "Underfloor temperatures", "printed_page": "9"},
+        {"title": "Underfloor temperatures", "printed_page": "40"},
+    ]
+    new_rows = [
+        {
+            "title": "Underfloor temperatures",
+            "page": page,
+            "level": 2,
+            "printed_page": folio,
+            "src_page": 7,
+            "ri": ri,
+            "decision": "deterministic_single",
+        }
+        for page, folio, ri in [
+            (23, "9", 1),
+            (24, "40", 2),
+            (25, "9", 1),
+            (26, "40", 2),
+        ]
+    ]
+    agent = _followup_patch_agent(toc_rows=toc_rows, new_rows=new_rows)
+    out = hybrid.HybridAgent.stage_patch(agent)
+    assert sorted((row[1], row[2]) for row in out["outline"]) == [
+        ("Underfloor temperatures", 23),
+        ("Underfloor temperatures", 24),
+        ("Underfloor temperatures", 72),
+    ]
+    assert len(out["conflicts"]) == 2
+
+
+def test_row_heading_ok_accepts_multiline_heading_but_rejects_contents_listing():
+    def line(text, y, x=0.1):
+        return {
+            "text": text,
+            "x0": x,
+            "x1": x + 0.4,
+            "y0": y,
+            "y1": y + 0.03,
+            "size": 10.0,
+            "bold": False,
+        }
+
+    agent = object.__new__(hybrid.HybridAgent)
+    agent.n = 2
+    agent.flines = [
+        [line("ENERGY", 0.10), line("REDUCTION", 0.13)],
+        [line("CONTENTS", 0.02), line("ENERGY", 0.10), line("REDUCTION", 0.13)],
+    ]
+    heading = {"title": "Energy reduction", "page": 1}
+    assert hybrid.HybridAgent._row_heading_ok(agent, heading) is True
+    assert (
+        hybrid.HybridAgent._row_heading_ok(agent, {**heading, "page": 2}) is False
+    )
+    assert hybrid.HybridAgent._row_heading_ok(agent, {**heading, "title": ""}) is False
+    assert hybrid.HybridAgent._row_heading_ok(agent, {**heading, "page": 3}) is False
+
+
 def test_emit_printed_tree_keeps_child_when_same_depth_addition_inserted():
     nodes = {
         0: {"row_id": 0, "parent_id": None},
