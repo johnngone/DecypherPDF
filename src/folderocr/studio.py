@@ -5,6 +5,7 @@ import json
 import math
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from fastapi import Body, Depends, Form, HTTPException, Request, UploadFile
@@ -14,12 +15,43 @@ from pydantic import ValidationError
 from . import assistant as ai
 from . import editions as ed
 from .config import Profile
-from .files import SUPPORTED, contained, fingerprint, sha256
+from .files import SUPPORTED, contained, fingerprint, publish as move_path, sha256
 from .layout import contact_sheet, evidence, first_cover_is_preferred
 from .naming import safe_value
 
 PREFIX = "/api/v1"
 DOC = PREFIX + "/documents/{job_id}"
+
+
+def park_source(paths, job):
+    """Move a cancelled or failed job's input file into the hidden input Trash."""
+    source = Path(job["source"])
+    try:
+        relative = source.relative_to(paths.input)
+    except ValueError:
+        return None
+    if not source.is_file() or any(part.startswith(".") for part in relative.parts):
+        return None
+    parked = paths.input / ".trash" / job["id"] / relative.name
+    if parked.exists():
+        raise FileExistsError("The source is already in the Trash folder")
+    move_path(source, parked)
+    return str(relative)
+
+
+def restore_source(paths, job):
+    """Restore a parked input file without replacing an existing file."""
+    relative = job.get("trashed_source")
+    if not relative:
+        return
+    source = contained(paths.input, relative)
+    parked = paths.input / ".trash" / job["id"] / source.name
+    if not parked.exists():
+        return
+    if source.exists():
+        raise FileExistsError("The original input path is occupied")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    move_path(parked, source)
 
 
 def raster_info(page):
@@ -701,11 +733,42 @@ def install(app, service, get_job, original, lock):
             raise ValueError("Confirm the file operation first")
         with lock, service.queue_lock:
             job = get_job(job_id)
-            if job["state"] != "completed":
-                raise ValueError("Wait for processing")
             action = body["action"]
+            if action == "delete":
+                if not job.get("trashed"):
+                    raise ValueError("Move the item to Trash first")
+                # Remove only the list record. Files on disk stay permanently.
+                db.delete_job(job_id)
+                return {"ok": True}
             if action not in ("rename", "move_file", "trash", "restore_file"):
                 raise ValueError("Invalid operation")
+            if job["state"] != "completed":
+                if job["state"] not in {"failed", "cancelled", "superseded"}:
+                    raise ValueError("Wait for processing")
+                if action not in ("trash", "restore_file"):
+                    raise ValueError("Wait for processing")
+                if bool(job.get("trashed")) != (action == "restore_file"):
+                    raise ValueError("File state changed")
+                if action == "trash":
+                    shared = any(
+                        other["id"] != job_id
+                        and other.get("source") == job.get("source")
+                        and not other.get("trashed")
+                        for other in db.jobs(limit=2**31 - 1)
+                    )
+                    source = None if shared else park_source(paths, job)
+                    db.update(
+                        job_id,
+                        trashed=True,
+                        trashed_at=time.time(),
+                        trashed_source=source,
+                    )
+                else:
+                    restore_source(paths, job)
+                    db.update(
+                        job_id, trashed=None, trashed_at=None, trashed_source=None
+                    )
+                return {"ok": True}
             if bool(job.get("trashed")) != (action == "restore_file"):
                 raise ValueError("File state changed")
             if (paths.data / "library" / job_id / "publish.json").exists():
@@ -723,6 +786,19 @@ def install(app, service, get_job, original, lock):
                 action == "restore_file",
             )
             return {"ok": True}
+
+    @app.post(PREFIX + "/trash/empty")
+    def empty_trash(body: dict = Body(...)):
+        if not body.get("confirmed"):
+            raise ValueError("Confirm the Trash operation first")
+        with lock, service.queue_lock:
+            removed = 0
+            for job in db.jobs(limit=2**31 - 1):
+                if job.get("trashed"):
+                    # Remove only list records. Files on disk stay permanently.
+                    db.delete_job(job["id"])
+                    removed += 1
+            return {"removed": removed}
 
     @app.post(PREFIX + "/cleanup")
     def cleanup(kind: str, confirmed: bool = False):

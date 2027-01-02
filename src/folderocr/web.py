@@ -20,6 +20,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from . import __version__
 from .config import NamingPreview, Paths, Profile, Settings
 from .db import ACTIVE, TERMINAL
 from .files import SUPPORTED, atomic_json, contained, fingerprint, publish
@@ -46,7 +47,7 @@ def create_app(paths: Paths | None = None, background=True):
         yield
         service.stop()
 
-    app = FastAPI(title="DecypherPDF", version="0.7.4", lifespan=lifespan)
+    app = FastAPI(title="DecypherPDF", version=__version__, lifespan=lifespan)
     app.state.service = service
     app.mount("/static", StaticFiles(directory=PACKAGE / "static"), name="static")
     templates = Jinja2Templates(directory=PACKAGE / "templates")
@@ -173,6 +174,7 @@ def create_app(paths: Paths | None = None, background=True):
             context={
                 "view": view,
                 "nav_view": view,
+                "version": __version__,
             },
         )
 
@@ -182,7 +184,7 @@ def create_app(paths: Paths | None = None, background=True):
         return templates.TemplateResponse(
             request=request,
             name="review.html",
-            context={"job": job, "nav_view": "history"},
+            context={"job": job, "nav_view": "history", "version": __version__},
         )
 
     @app.get("/healthz")
@@ -195,6 +197,7 @@ def create_app(paths: Paths | None = None, background=True):
     @app.get("/api/status")
     def status():
         return {
+            "version": __version__,
             "settings": service.db.settings().model_dump(),
             "profiles": service.db.profiles(),
             "paths": paths.public(),

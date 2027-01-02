@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 import uvicorn
 
 
+from folderocr import __version__
 from folderocr.config import Paths
 
 from folderocr.files import fingerprint
@@ -71,6 +72,7 @@ def main():
                 page.goto(base)
                 page.set_default_timeout(5500)
                 page.locator(".job").first.wait_for()
+                assert page.locator(".version").inner_text() == "v" + __version__
                 page.on(
                     "response",
                     lambda r: errors.append(str(r.status) + " " + r.url)
@@ -94,8 +96,11 @@ def main():
                 page.keyboard.press("Escape")
                 if mode == "mobile":
                     page.get_by_text("+ Scan", exact=True).click()
+                assert page.locator("#color").input_value() == "preserve"
+                assert page.locator("#bookmarks").input_value() == "yes"
                 page.select_option("#compression", "lossless")
                 assert page.locator("#color").is_disabled()
+                assert page.locator("#color").input_value() == "preserve"
                 page.select_option("#compression", "custom")
                 data = Path(job["outputs"]["pdf"]).read_bytes()
                 page.set_input_files(

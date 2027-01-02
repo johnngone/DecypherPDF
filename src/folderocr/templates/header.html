@@ -1,6 +1,7 @@
 <header>
 <a class="brand" aria-label="DecypherPDF home" href="/"><img src="/static/logo.svg?v=712d17a28b1c" alt="" width="38" height="38"><span>ecypherPDF</span></a>
+<span class="version" title="DecypherPDF version">v{{ version }}</span>
 <div class="flex"></div>
-<span class="online" id="health">Connecting</span><button id="config" class="dark" onclick="settings()" title="Settings"><i data-icon="gear"></i><span class="desktop">Settings</span></button>
+<span class="online idle" id="health" title="Checking backend health">Connecting</span><button id="config" class="dark" onclick="settings()" title="Settings"><i data-icon="gear"></i><span class="desktop">Settings</span></button>
 </header>
 <dialog id="modal"></dialog><div role="status" id="toast" hidden></div>

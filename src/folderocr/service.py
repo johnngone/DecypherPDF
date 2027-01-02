@@ -318,6 +318,7 @@ class Service:
                     self._resource_tick = time.monotonic() + 1
                 if time.monotonic() >= self._next_cleanup:
                     self._cleanup_previews()
+                    self._cleanup_trash()
                     self._next_cleanup = time.monotonic() + 3600
                 while not self.incoming.empty():
                     self.observe(self.incoming.get_nowait())
@@ -801,6 +802,32 @@ class Service:
                 self.observed.pop(job["source"], None)
                 removed += 1
             return removed
+
+    def _cleanup_trash(self):
+        days = self.db.settings().trash_retention_days
+        if not days:
+            return 0
+        cutoff = time.time() - days * 86400
+        removed = 0
+        for job in self.db.jobs(limit=2**31 - 1):
+            if not job.get("trashed") or job["id"] in self.processes:
+                continue
+            when = (
+                job.get("trashed_at")
+                or job.get("updated")
+                or job.get("finished")
+                or job.get("created")
+                or 0
+            )
+            try:
+                expired = float(when) < cutoff
+            except (TypeError, ValueError):
+                expired = False
+            if expired:
+                # Removing a Trash entry only drops the list record.
+                self.db.delete_job(job["id"])
+                removed += 1
+        return removed
 
     def _cleanup_previews(self):
         import re

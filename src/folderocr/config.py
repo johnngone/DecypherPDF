@@ -70,6 +70,7 @@ class Profile(StrictModel):
     existing_text: Literal["replace", "skip", "rebuild"] = "replace"
     smart: bool = False
     auto_layout: bool = True
+    bookmarks: bool = True
     color_policy: Literal["auto", "preserve", "mono"] = "auto"
     target_mb: int = Field(default=0, ge=0)
     image_mode: Literal["preserve", "lossless", "custom"] = "preserve"
@@ -152,6 +153,7 @@ class Settings(StrictModel):
     max_upload_mb: int = Field(default=2048, ge=1, le=131072)
     image_dpi: int = Field(default=300, ge=72, le=1200)
     minimum_free_mb: int = Field(default=256, ge=0, le=1048576)
+    trash_retention_days: int = Field(default=30, ge=0, le=3650)
     paused: bool = False
     resources: Resources = Field(default_factory=Resources)
 
@@ -221,6 +223,7 @@ def builtin_profiles():
             name="Smart scan",
             smart=True,
             image_mode="custom",
+            color_policy="preserve",
             detection_size=2400,
             detection_limit="max",
             recognition_max_side=3300,

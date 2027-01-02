@@ -55,6 +55,22 @@ class Database:
                         for key, value in builtin_profiles().items()
                     ],
                 )
+            else:
+                # Carry the new preserve-color and bookmark defaults into
+                # databases created before those defaults existed.
+                row = con.execute(
+                    "SELECT body FROM profiles WHERE id='smart'"
+                ).fetchone()
+                if row:
+                    body = json.loads(row[0])
+                    if "bookmarks" not in body:
+                        if body.get("color_policy") == "auto":
+                            body["color_policy"] = "preserve"
+                        body["bookmarks"] = True
+                        con.execute(
+                            "UPDATE profiles SET body=? WHERE id='smart'",
+                            (json.dumps(body),),
+                        )
 
     @contextmanager
     def connection(self, write=False):

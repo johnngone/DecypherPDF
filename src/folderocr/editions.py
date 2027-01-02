@@ -937,7 +937,12 @@ def recheck(root, state, job):
                 atomic_json(check, saved)
             records.append(saved[0])
             features.append(saved[1])
-    found, _ = audit(records, features, version["outline"])
+    found, _ = audit(
+        records,
+        features,
+        version["outline"],
+        bookmarks=job.get("profile", {}).get("bookmarks", True),
+    )
     positions = {r["id"]: n for n, r in enumerate(rows, 1)}
     inherited = {(title, key) for _, title, key in state["versions"][0]["outline"]}
     for _, title, key in version["outline"]:
@@ -1145,6 +1150,7 @@ def relocate(paths, db, job, name, subfolder, trash=False, restore=False):
                 outputs={"pdf": str(dest[0])},
                 archive=str(dest[1]),
                 trashed=[str(p) for p in old] if trash else None,
+                trashed_at=time.time() if trash else None,
                 display=dest[0].name,
             )
             con.execute(

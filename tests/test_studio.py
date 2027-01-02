@@ -40,6 +40,55 @@ def ingest(paths, studio, combine=False):
     return job, "/api/v1/documents/" + key
 
 
+def test_status_reports_current_package_version(studio):
+    from folderocr import __version__
+
+    client, _ = studio
+    assert client.get("/api/status").json()["version"] == __version__
+    assert client.app.version == __version__
+    assert f"v{__version__}" in client.get("/").text
+    assert "0.7.4" not in client.get("/static/app.js").text
+
+
+def test_bookmark_setting_disables_generation_and_keeps_authored(
+    paths, studio, monkeypatch
+):
+    from folderocr import bookmark_cascade, navigation
+
+    client, db = studio
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Bookmark processing should be disabled")
+
+    monkeypatch.setattr(navigation, "resolve", unexpected)
+    monkeypatch.setattr(bookmark_cascade, "extract_deterministic", unexpected)
+    monkeypatch.setattr(bookmark_cascade, "assist", unexpected)
+    profile = {**db.profiles()["smart"], "auto_layout": False, "bookmarks": False}
+
+    def scan(name, authored=False):
+        source = make_pdf(paths.data / name, pages=2)
+        if authored:
+            with fitz.open(source) as doc:
+                doc.set_toc([[1, "CONTROL PARTS", 2]])
+                doc.saveIncr()
+        response = client.post(
+            "/api/upload",
+            files=[("files", (name, source.read_bytes(), "application/pdf"))],
+            data={"profile": "smart", "profile_options": json.dumps(profile)},
+        )
+        assert response.status_code == 200, response.text
+        job_id = response.json()["jobs"][0]["id"]
+        process_job(job_id, paths, engine_factory=FakeEngine)
+        job = db.get(job_id)
+        assert job["state"] == "completed", job["error"]
+        assert job["profile"]["bookmarks"] is False
+        with fitz.open(job["outputs"]["pdf"]) as doc:
+            return doc.get_toc()
+
+    assert scan("plain.pdf") == []
+    assert scan("authored.pdf", authored=True) == [[1, "CONTROL PARTS", 2]]
+
+
 def test_smart_edits(paths, studio):
     client, db = studio
     job, url = ingest(paths, studio)

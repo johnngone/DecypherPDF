@@ -538,7 +538,7 @@ def split_contents_refs(lines, rows):
             yield min(matches)[2], number
 
 
-def audit(records, features, existing):
+def audit(records, features, existing, bookmarks=True):
     issues = []
     last = None
     seen = {}
@@ -702,6 +702,8 @@ def audit(records, features, existing):
                         )
                     )
             last = n, num
+    if not bookmarks:
+        return issues, []
     from .navigation import resolve
 
     navigation_issues, toc = resolve(records, features, existing)
@@ -800,12 +802,17 @@ def process(draft, output, records, profile, update, check, work, resources, ret
         if retry_rotated:
             retry_rotated(features)
         recognize_bleed_through(doc, records, features)
-        existing = doc.get_toc()
+        existing = doc.get_toc() if profile.bookmarks else []
         if existing and members:
             authored, _ = bundle_navigation(existing, [], members, records, features)
             if len(authored) < len(existing):
                 existing = []
-        issues, toc = audit(list(reading_records(records, features)), features, existing)
+        issues, toc = audit(
+            list(reading_records(records, features)),
+            features,
+            existing,
+            bookmarks=profile.bookmarks,
+        )
         issues.extend(plate_findings(doc, features, check))
     if profile.image_mode == "custom":
         trial = profile.model_copy(update={"output_dpi": 300})

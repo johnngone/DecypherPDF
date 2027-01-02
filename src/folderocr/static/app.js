@@ -39,8 +39,11 @@ const btn = (title, fn, cl = "") =>
   '">' +
   esc(title) +
   "</button>";
-const field = (id, title, val, type = "text") =>
-  "<label>" +
+const tip = (help) => (help ? ' title="' + esc(help) + '"' : "");
+const field = (id, title, val, type = "text", help = "") =>
+  "<label" +
+  tip(help) +
+  ">" +
   esc(title) +
   '<input id="' +
   id +
@@ -48,21 +51,30 @@ const field = (id, title, val, type = "text") =>
   type +
   '" value="' +
   esc(val) +
-  '"></label>';
-const check = (id, title, val) =>
-  '<label><input type="checkbox" id="' +
+  '"' +
+  tip(help) +
+  "></label>";
+const check = (id, title, val, help = "") =>
+  "<label" +
+  tip(help) +
+  '><input type="checkbox" id="' +
   id +
   '" ' +
   (val ? "checked" : "") +
+  tip(help) +
   "> " +
   esc(title) +
   "</label>";
-const select = (id, title, options, val) =>
-  "<label>" +
+const select = (id, title, options, val, help = "") =>
+  "<label" +
+  tip(help) +
+  ">" +
   esc(title) +
   '<select id="' +
   id +
-  '">' +
+  '"' +
+  tip(help) +
+  ">" +
   Object.entries(options)
     .map(
       ([k, v]) =>
@@ -171,14 +183,22 @@ async function statusInfo() {
   ]);
   config = sys.settings;
   profile = sys.profiles.smart;
-  $("health").textContent = sys.health.ok
+  const health = $("health");
+  health.textContent = sys.health.ok
     ? (config.paused ? "Paused" : "Ready") +
       "  ·  " +
       { offline: "AI off", local: "Local AI", cloud: "Cloud AI" }[
         assistant.config.mode
       ]
     : "Check system";
-  $("health").classList.toggle("warn", !sys.health.ok || config.paused);
+  health.classList.remove("ok", "idle", "bad");
+  health.classList.add(!sys.health.ok ? "bad" : config.paused ? "idle" : "ok");
+  health.title = !sys.health.ok
+    ? "Health check failed: " +
+      (sys.health.errors || []).join("; ")
+    : config.paused
+      ? "Queue is paused. Backend checks passed."
+      : "Ready: backend checks passed (storage, OCR models and database).";
   if (home)
     $("pause").textContent = config.paused ? "Resume queue" : "Pause queue";
 }
@@ -198,8 +218,10 @@ async function settings(tab = 0) {
     ocr = profile.files.ocr,
     archive = profile.files.originals;
   const sub = (s) => s.replace(/\/?\{relative_dir\}$/, "");
-  const folders = (id, label, mount, val) =>
-    "<label>" +
+  const folders = (id, label, mount, val, help = "") =>
+    "<label" +
+    tip(help) +
+    ">" +
     label +
     '<div class="row"><select style="width:118px" id="' +
     id +
@@ -224,18 +246,48 @@ async function settings(tab = 0) {
     id +
     '" value="' +
     esc(val) +
-    '" placeholder="Subfolder">' +
+    '" placeholder="Subfolder"' +
+    tip(help) +
+    ">" +
     btn("Browse", "browse('" + id + "')") +
     "</div></label>";
+  const tooltips = {
+    ocr_workers: "Number of pages processed in parallel by OCR workers.",
+    compression_workers: "Number of image-compression workers run in parallel.",
+    cpu_threads: "CPU threads available to each OCR or compression process.",
+    concurrency: "Maximum number of CPU OCR jobs processed at the same time.",
+    gpu_concurrency: "Maximum number of GPU OCR jobs processed at the same time.",
+    ram_reserve_mb: "System RAM kept free for the operating system (MB).",
+    gpu_reserve_mb: "GPU memory kept free for the system (MB).",
+    gpu_memory_mb: "Approximate GPU memory needed per GPU OCR worker (MB).",
+  };
   const content = [
-    check("watchOn", "Watch for new files", config.watch) +
-      folders("watch", "Watch folder", "input", config.watch_path) +
-      folders("out", "Searchable PDFs", ocr.destination, sub(ocr.subfolder)) +
+    check(
+      "watchOn",
+      "Watch for new files",
+      config.watch,
+      "Automatically process files placed in the watch folder.",
+    ) +
+      folders(
+        "watch",
+        "Watch folder",
+        "input",
+        config.watch_path,
+        "Subfolder inside /input to watch for new files.",
+      ) +
+      folders(
+        "out",
+        "Searchable PDFs",
+        ocr.destination,
+        sub(ocr.subfolder),
+        "Folder and subfolder where processed searchable PDFs are saved.",
+      ) +
       folders(
         "arc",
         "Original archives",
         archive.destination,
         sub(archive.subfolder),
+        "Folder and subfolder where original scans and archives are saved.",
       ) +
       '<p>Choose folders inside the mounted storage. Change the host mappings in Docker or Unraid. Existing documents stay in their saved locations.</p><div id="picker"></div>' +
       btn("Test folders", "testFolders()", "soft"),
@@ -244,81 +296,189 @@ async function settings(tab = 0) {
       "Compression",
       { custom: "Smart lossy", lossless: "Lossless" },
       profile.image_mode,
+      "Smart lossy compresses images after OCR while protecting fine detail. Lossless keeps original image pixels.",
     ) +
-      check("autoLayout", "Apply verified swaps, foldout joins and scanner-border crops (Smart lossy)", profile.auto_layout) +
+      check(
+        "autoLayout",
+        "Apply verified swaps, foldout joins and scanner-border crops (Smart lossy)",
+        profile.auto_layout,
+        "Apply only verified page swaps, foldout joins and scanner-border crops. Only available with Smart lossy; Lossless leaves pages unchanged.",
+      ) +
       select(
         "defColor",
         "Color",
         { auto: "Automatic", preserve: "Preserve color", mono: "Monochrome" },
         profile.color_policy,
+        "Automatic keeps color where it helps. Preserve color keeps RGB scans. Monochrome converts to grayscale or black-and-white. Disabled with Lossless.",
+      ) +
+      select(
+        "defBookmarks",
+        "Bookmarks",
+        { yes: "Yes", no: "No" },
+        profile.bookmarks === false ? "no" : "yes",
+        "Yes builds bookmarks automatically and preserves authored ones. No skips automatic bookmark extraction; authored bookmarks stay intact.",
       ) +
       select(
         "modelSize",
         "OCR model",
         { small: "Small", medium: "Medium" },
         profile.model,
+        "Small is faster and lighter. Medium can improve accuracy on difficult scans at higher CPU and RAM cost.",
       ) +
-      field("ocrDpi", "OCR resolution (dpi)", profile.ocr_dpi, "number") +
+      field(
+        "ocrDpi",
+        "OCR resolution (dpi)",
+        profile.ocr_dpi,
+        "number",
+        "Resolution used for text recognition. Higher values can read small text better but use more time and memory.",
+      ) +
       field(
         "sizeTarget",
         "Soft target in MB · 0 for automatic",
         profile.target_mb,
         "number",
+        "Raises a checklist warning when the output PDF is larger than this. It does not force extra compression; 0 disables the target.",
       ) +
       field(
         "settle",
         "Watch delay in seconds",
         config.stable_seconds,
         "number",
+        "How long a new file must stay unchanged before the folder watcher processes it.",
       ) +
       field(
         "quality",
         "Archive level (0–9)",
         archive.compression_level,
         "number",
+        "7-Zip compression level for original archives. Higher levels take longer and usually make smaller archives.",
       ) +
-      "<p>Applies to new scans and automatic folder jobs.</p>",
-    '<label class="aiSwitch"><input type="checkbox" id="aiEnabled" role="switch"' +
+      "<p>Applies to automatic folder jobs and default web uploads.</p>",
+    '<label class="aiSwitch"' +
+      tip("Enable optional AI for bookmark review, investigation and document chat.") +
+      '><input type="checkbox" id="aiEnabled" role="switch"' +
       (a.mode !== "offline" ? " checked" : "") +
+      tip("Enable optional AI for bookmark review, investigation and document chat.") +
       "> Enable AI</label>" +
       '<div id="providerOptions"><div class="row wrap">' +
       ["Ollama (local)", "OpenAI", "DeepSeek", "OpenRouter"]
         .map((v, i) => btn(v, "preset(" + i + ")", "soft"))
         .join("") +
       "</div>" +
-      field("endpoint", "API base URL", a.url) +
-      check("allowHttp", "Allow insecure HTTP on trusted local servers", a.allow_http) +
-      field("model", "Model", a.model) +
-      '<label>API key<input id="key" type="password" autocomplete="off"' +
+      field(
+        "endpoint",
+        "API base URL",
+        a.url,
+        "text",
+        "OpenAI-compatible API address. It must be reachable from the DecypherPDF server.",
+      ) +
+      check(
+        "allowHttp",
+        "Allow insecure HTTP on trusted local servers",
+        a.allow_http,
+        "Allow plain HTTP endpoints on trusted local networks.",
+      ) +
+      field("model", "Model", a.model, "text", "Model ID sent to the provider.") +
+      '<label' +
+      tip("Provider API key. Leave blank to keep the saved key.") +
+      '>API key<input id="key" type="password" autocomplete="off"' +
       (assistant.has_key ? ' placeholder="********"' : "") +
+      tip("Provider API key. Leave blank to keep the saved key.") +
       "></label>" +
-      check("removeKey", "Forget saved key", false) +
+      check(
+        "removeKey",
+        "Forget saved key",
+        false,
+        "Clear the saved provider API key when settings are saved.",
+      ) +
       check(
         "automatic",
         "Investigate ambiguous findings automatically",
         a.automatic,
+        "Let the configured provider review ambiguous OCR and navigation findings. May incur usage charges.",
       ) +
       check(
         "images",
         "Allow selected image crops in cloud requests",
         a.images,
+        "Allow selected page image crops to be sent to cloud providers during bookmark review.",
       ) +
       '<p>Hosted providers receive selected OCR excerpts. Changing the endpoint clears the saved key.</p><div class="row">' +
-      field("rateIn", "USD / 1M input", a.input_rate, "number") +
-      field("rateOut", "USD / 1M output", a.output_rate, "number") +
+      field(
+        "rateIn",
+        "USD / 1M input",
+        a.input_rate,
+        "number",
+        "Price per 1 million input tokens, used for local budget estimates.",
+      ) +
+      field(
+        "rateOut",
+        "USD / 1M output",
+        a.output_rate,
+        "number",
+        "Price per 1 million output tokens, used for local budget estimates.",
+      ) +
       '</div><div class="row">' +
-      field("cap", "Budget / document", a.per_job, "number") +
-      field("month", "Monthly budget", a.monthly, "number") +
+      field(
+        "cap",
+        "Budget / document",
+        a.per_job,
+        "number",
+        "Estimated spending limit per document in USD.",
+      ) +
+      field(
+        "month",
+        "Monthly budget",
+        a.monthly,
+        "number",
+        "Estimated monthly spending limit in USD.",
+      ) +
       "</div><p>Rates are examples. Enter your own provider rates for budget estimates.</p>" +
       "<h3>Bookmark agent limits</h3>" +
       "<p>Rounds and calls scale with document pages. The agent adds one round for each started block of pages above the base page count. Calls are twice the rounds, bounded by the minimum and maximum. Time scales with rounds and provider, up to each provider maximum.</p>" +
       '<div class="row wrap">' +
-      field("agentBasePages", "Pages before scaling", b.base_pages, "number") +
-      field("agentBaseRounds", "Base rounds", b.base_rounds, "number") +
-      field("agentPagesPerRound", "Pages per extra round", b.pages_per_round, "number") +
-      field("agentMaxRounds", "Maximum rounds", b.max_rounds, "number") +
-      field("agentMinCalls", "Minimum calls", b.min_calls, "number") +
-      field("agentMaxCalls", "Maximum calls", b.max_calls, "number") +
+      field(
+        "agentBasePages",
+        "Pages before scaling",
+        b.base_pages,
+        "number",
+        "Documents up to this page count use the base number of rounds.",
+      ) +
+      field(
+        "agentBaseRounds",
+        "Base rounds",
+        b.base_rounds,
+        "number",
+        "Number of review rounds allowed for a small document.",
+      ) +
+      field(
+        "agentPagesPerRound",
+        "Pages per extra round",
+        b.pages_per_round,
+        "number",
+        "Add one review round for each started block of pages above the base page count.",
+      ) +
+      field(
+        "agentMaxRounds",
+        "Maximum rounds",
+        b.max_rounds,
+        "number",
+        "Upper limit on bookmark review rounds regardless of page count.",
+      ) +
+      field(
+        "agentMinCalls",
+        "Minimum calls",
+        b.min_calls,
+        "number",
+        "Lower bound on provider/tool calls per document.",
+      ) +
+      field(
+        "agentMaxCalls",
+        "Maximum calls",
+        b.max_calls,
+        "number",
+        "Upper bound on provider/tool calls per document.",
+      ) +
       "</div>" +
       [
         ["local", "Local", "Local"],
@@ -334,12 +494,14 @@ async function settings(tab = 0) {
               label + " seconds / round",
               b[key].seconds_per_round,
               "number",
+              "Maximum time allowed for each bookmark review round with this provider type.",
             ) +
             field(
               "agent" + id + "Max",
               label + " maximum seconds",
               b[key].max_seconds,
               "number",
+              "Overall time limit for bookmark review with this provider type.",
             ) +
             "</div>",
         )
@@ -351,12 +513,14 @@ async function settings(tab = 0) {
       "OCR device",
       { auto: "Automatic", cpu: "CPU", gpu: "GPU" },
       r.device,
+      "Choose Automatic, CPU or GPU processing for OCR.",
     ) +
       select(
         "management",
         "Worker allocation",
         { auto: "Automatic", manual: "Manual" },
         r.management,
+        "Automatic chooses worker counts and overlap from available resources. Manual uses the values below.",
       ) +
       [
         "ocr_workers",
@@ -368,9 +532,11 @@ async function settings(tab = 0) {
         "gpu_reserve_mb",
         "gpu_memory_mb",
       ]
-        .map((k) => field(k, k.replaceAll("_", " "), r[k], "number"))
+        .map((k) =>
+          field(k, k.replaceAll("_", " "), r[k], "number", tooltips[k]),
+        )
         .join(""),
-    '<p>Drafts, previous revisions and original scans are retained for restoration. Preview cleanup leaves them intact.</p><div class="row">' +
+    '<p>Drafts, previous revisions and original scans are retained for restoration. Preview cleanup leaves them intact. Deleting Trash entries removes them from the list only; files on disk stay permanently.</p><div class="row">' +
       btn("Clear previews", "cleanup('previews')") +
       btn("Clear logs", "cleanup('logs')") +
       "</div>" +
@@ -379,12 +545,37 @@ async function settings(tab = 0) {
         "Minimum free space (MB)",
         config.minimum_free_mb,
         "number",
+        "Pause new work if free disk space falls below this amount (MB).",
       ) +
-      field("uploadMax", "Maximum upload (MB)", config.max_upload_mb, "number"),
-    "<b>DecypherPDF · 0.7.4</b><p>For trusted networks. Protect this installation before sharing access.</p>" +
-      field("pass", "Set or change application password", "", "password") +
+      field(
+        "uploadMax",
+        "Maximum upload (MB)",
+        config.max_upload_mb,
+        "number",
+        "Largest single file accepted by web uploads and folder staging (MB).",
+      ) +
+      field(
+        "trashDays",
+        "Trash retention (days) · 0 keeps forever",
+        config.trash_retention_days,
+        "number",
+        "Remove Trash entries from the list after this many days. Files on disk are kept permanently; 0 keeps entries until manually deleted.",
+      ),
+    "<p>For trusted networks. Protect this installation before sharing access.</p>" +
+      field(
+        "pass",
+        "Set or change application password",
+        "",
+        "password",
+        "Protect the web interface. Leave blank to keep the current password.",
+      ) +
       (assistant.password
-        ? check("removePass", "Remove password", false) +
+        ? check(
+            "removePass",
+            "Remove password",
+            false,
+            "Remove web interface protection when settings are saved.",
+          ) +
           '<form method="post" action="/logout"><button>Sign out</button></form>'
         : "") +
       "<h3>Diagnostics</h3><pre>" +
@@ -403,6 +594,20 @@ async function settings(tab = 0) {
       btn("Save changes", "saveSettings(" + tab + ")", "primary"),
     true,
   );
+  if (tab === 1) {
+    const mode = $("defMode"),
+      color = $("defColor"),
+      layout = $("autoLayout");
+    mode.onchange = () => {
+      const loss = mode.value === "lossless";
+      for (const control of [color, layout]) {
+        control.disabled = loss;
+        control.closest("label").classList.toggle("disabled", loss);
+      }
+      if (loss) color.value = "preserve";
+    };
+    mode.onchange();
+  }
   if (tab === 2) {
     $("aiEnabled").onchange = () =>
       vis("providerOptions", $("aiEnabled").checked);
@@ -548,6 +753,7 @@ async function saveSettings(t) {
       image_mode: val("defMode"),
       auto_layout: checked("autoLayout"),
       color_policy: val("defColor"),
+      bookmarks: val("defBookmarks") === "yes",
       ocr_dpi: num("ocrDpi"),
       target_mb: num("sizeTarget"),
     });
@@ -571,6 +777,7 @@ async function saveSettings(t) {
     if (t === 4) {
       config.minimum_free_mb = num("free");
       config.max_upload_mb = num("uploadMax");
+      config.trash_retention_days = num("trashDays");
     }
     if (t < 2) await api("/api/profiles/smart", profile, "PUT");
     await api("/api/settings", config, "PUT");
@@ -601,13 +808,20 @@ async function cleanup(k) {
 }
 function defaults() {
   $("compression").value = profile.image_mode;
-  $("color").value = profile.color_policy;
+  $("color").value = ["preserve", "auto", "mono"].includes(
+    profile.color_policy,
+  )
+    ? profile.color_policy
+    : "preserve";
+  $("bookmarks").value = profile.bookmarks === false ? "no" : "yes";
   policy();
 }
 function policy() {
   const loss = $("compression").value === "lossless";
-  $("color").disabled = loss;
-  if (loss) $("color").value = "preserve";
+  const color = $("color");
+  color.disabled = loss;
+  color.closest("label").classList.toggle("disabled", loss);
+  if (loss) color.value = "preserve";
   $("hint").textContent = loss
     ? "Keep original pixels and colors. Add searchable text and optimize PDF structure."
     : "Reduce clear text to 300 dpi. Protect fine drawings, covers and uncertain pages.";
@@ -748,6 +962,7 @@ async function upload(group) {
       ...profile,
       image_mode: $("compression").value,
       color_policy: $("color").value,
+      bookmarks: $("bookmarks").value === "yes",
     }),
   );
   modal.close();
@@ -808,7 +1023,8 @@ function draw() {
     Processing: (j) => !terminal(j),
     "Needs review": (j) => j.finding_count && !j.trashed,
     Completed: (j) => j.state === "completed" && !j.trashed,
-    Failed: (j) => ["failed", "cancelled"].includes(j.state),
+    Failed: (j) =>
+      !j.trashed && ["failed", "cancelled"].includes(j.state),
     Trash: (j) => j.trashed,
   };
   sessionStorage.setItem("filter", filter);
@@ -919,6 +1135,8 @@ function draw() {
     jobs.filter((j) => !terminal(j)).length +
     " active";
   $("capacity").textContent = jobs.filter((j) => j.draft).length + " drafts";
+  vis("trashBar", filter === "Trash");
+  $("emptyTrashBtn").disabled = !jobs.some((j) => j.trashed);
   vis("bulk", selected.size > 0);
   $("bulk").innerHTML =
     selected.size +
@@ -943,7 +1161,8 @@ function jobInfo(j) {
       esc(j.error) +
       '</p><div class="row">' +
       (j.trashed
-        ? btn("Restore", "manage('restore_file')")
+        ? btn("Restore", "manage('restore_file')") +
+          btn("Delete", "manage('delete')", "danger")
         : ready
           ? download(j, "pdf", "PDF") +
             download(j, "original-archive", "Original .7z") +
@@ -955,8 +1174,19 @@ function jobInfo(j) {
           : btn(
               terminal(j) ? "Retry" : "Cancel",
               "jobAction('" + (terminal(j) ? "retry" : "cancel") + "')",
-            )) +
-      "</div><h3>Processing summary</h3><p>" +
+            ) +
+            (terminal(j)
+              ? btn("Trash", "manage('trash')", "danger")
+              : "")) +
+      "</div>" +
+      (j.trashed
+        ? '<p class="muted">Delete removes this entry from the list only. Files stay on disk permanently.' +
+          (j.trashed_at
+            ? " Trashed " + new Date(j.trashed_at * 1000).toLocaleString() + "."
+            : "") +
+          "</p>"
+        : "") +
+      "<h3>Processing summary</h3><p>" +
       esc(j.profile.name) +
       " · " +
       esc(j.actual_device) +
@@ -981,21 +1211,49 @@ async function manage(action) {
       : action === "move_file"
         ? prompt("Destination subfolder relative to each mount", "")
         : "";
-  if (
-    text === null ||
-    !confirm(
-      "Apply " + action.replace("_", " ") + " to PDF and archive? " + text,
-    )
-  )
-    return;
+  const confirmation =
+    action === "delete"
+      ? "Remove this item from the Trash list?\n\nFiles stay on disk permanently."
+      : action === "trash"
+        ? "Move this item to Trash?\n\nFiles stay on disk permanently." +
+          (activeJob.state === "completed"
+            ? " Published files move into a hidden .trash folder."
+            : "")
+        : action === "restore_file"
+          ? "Restore this item from Trash?"
+          : "Apply " +
+            action.replace("_", " ") +
+            " to PDF and archive? " +
+            text;
+  if (text === null || !confirm(confirmation)) return;
   await api("/api/v1/documents/" + activeJob.id + "/manage", {
     action,
     text,
     confirmed: true,
   });
   modal.close();
+  if (action === "delete")
+    toast("Removed from Trash list. Files were kept on disk.");
   if (home) refresh();
   else location.href = "/";
+}
+async function emptyTrash() {
+  if (
+    !confirm(
+      "Remove all items from the Trash list?\n\nFiles stay on disk permanently.",
+    )
+  )
+    return;
+  const result = await api("/api/v1/trash/empty", { confirmed: true });
+  selected.clear();
+  toast(
+    "Removed " +
+      result.removed +
+      " Trash item" +
+      (result.removed === 1 ? "" : "s") +
+      ". Files were kept on disk.",
+  );
+  await refresh();
 }
 async function bulkAction(k) {
   if (k === "Clear") {
@@ -1100,7 +1358,13 @@ async function start() {
   $("history").scrollTop = Number(sessionStorage.getItem("scroll") || 0);
   const stream = new EventSource("/api/events");
   stream.addEventListener("refresh", refresh);
-  stream.onerror = () => ($("health").textContent = "Reconnecting…");
+  stream.onerror = () => {
+    const health = $("health");
+    health.textContent = "Reconnecting…";
+    health.classList.remove("ok", "idle", "bad");
+    health.classList.add("bad");
+    health.title = "Connection to the server was interrupted.";
+  };
   stream.onopen = statusInfo;
   if (location.pathname === "/settings") settings();
 }

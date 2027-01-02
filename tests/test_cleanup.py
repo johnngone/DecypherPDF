@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,119 @@ def test_clear_failed_keeps_input_and_pauses_ingestion(paths):
     source = Path(job["source"])
     assert source.exists()
     assert service.db.settings().paused
+
+
+def test_trash_cancelled_moves_source_and_delete_keeps_files(paths):
+    app = create_app(paths, background=False)
+    service = app.state.service
+    db = service.db
+    source = paths.input / "cancelled.pdf"
+    source.write_bytes(b"test input")
+    job = db.enqueue(source, source.name, fingerprint(source))
+    db.update(job["id"], state="cancelled", stage="Cancelled")
+    work = paths.work / job["id"]
+    work.mkdir()
+    (work / "page.json").write_text("{}")
+    log = paths.data / "logs" / (job["id"] + ".log")
+    log.write_text("log")
+    with TestClient(app) as client:
+        url = "/api/v1/documents/" + job["id"] + "/manage"
+        response = client.post(url, json={"action": "delete", "confirmed": True})
+        assert response.status_code == 422
+        assert db.get(job["id"]) is not None
+        response = client.post(url, json={"action": "trash", "confirmed": True})
+        assert response.status_code == 200, response.text
+        trashed = db.get(job["id"])
+        assert trashed["trashed"] is True
+        assert trashed["trashed_source"] == "cancelled.pdf"
+        assert trashed["trashed_at"]
+        parked = paths.input / ".trash" / job["id"] / "cancelled.pdf"
+        assert parked.read_bytes() == b"test input"
+        assert not source.exists()
+        service.observe(parked)
+        assert str(parked) not in service.observed
+        response = client.post(
+            url, json={"action": "restore_file", "confirmed": True}
+        )
+        assert response.status_code == 200, response.text
+        restored = db.get(job["id"])
+        assert not restored.get("trashed") and not restored.get("trashed_source")
+        assert source.read_bytes() == b"test input"
+        assert not parked.exists()
+        assert (
+            client.post(url, json={"action": "trash", "confirmed": True}).status_code
+            == 200
+        )
+        response = client.post(url, json={"action": "delete", "confirmed": True})
+        assert response.status_code == 200, response.text
+        assert db.get(job["id"]) is None
+        assert parked.read_bytes() == b"test input"
+        assert work.exists() and log.exists()
+
+
+def test_empty_trash_removes_records_only(paths):
+    app = create_app(paths, background=False)
+    service = app.state.service
+    db = service.db
+    jobs = []
+    for name in ("first.pdf", "second.pdf"):
+        source = paths.input / name
+        source.write_bytes(b"test input")
+        job = db.enqueue(source, name, fingerprint(source))
+        db.update(job["id"], state="cancelled")
+        jobs.append((job, source))
+    with TestClient(app) as client:
+        for job, _ in jobs:
+            response = client.post(
+                "/api/v1/documents/" + job["id"] + "/manage",
+                json={"action": "trash", "confirmed": True},
+            )
+            assert response.status_code == 200, response.text
+        response = client.post("/api/v1/trash/empty", json={"confirmed": False})
+        assert response.status_code == 422
+        response = client.post("/api/v1/trash/empty", json={"confirmed": True})
+        assert response.json() == {"removed": 2}
+    for job, source in jobs:
+        parked = paths.input / ".trash" / job["id"] / source.name
+        assert parked.read_bytes() == b"test input"
+        assert db.get(job["id"]) is None
+
+
+def test_trash_retention_default_and_cleanup_keeps_files(paths):
+    app = create_app(paths, background=False)
+    service = app.state.service
+    db = service.db
+    settings = db.settings()
+    assert settings.trash_retention_days == 30
+    jobs = []
+    for name, age in (("old.pdf", 31), ("recent.pdf", 1)):
+        source = paths.input / name
+        source.write_bytes(b"test input")
+        job = db.enqueue(source, name, fingerprint(source))
+        when = time.time() - age * 86400
+        db.update(
+            job["id"],
+            state="cancelled",
+            trashed=True,
+            trashed_at=when,
+            updated=when,
+            finished=when,
+        )
+        work = paths.work / job["id"]
+        work.mkdir()
+        (work / "keep.txt").write_text("kept")
+        jobs.append((job, source, work))
+    assert service._cleanup_trash() == 1
+    old, recent = jobs
+    assert db.get(old[0]["id"]) is None
+    assert old[1].exists()
+    assert (old[2] / "keep.txt").exists()
+    assert db.get(recent[0]["id"]) is not None
+    settings.trash_retention_days = 0
+    db.save_settings(settings)
+    db.update(recent[0]["id"], trashed_at=time.time() - 3650 * 86400)
+    assert service._cleanup_trash() == 0
+    assert db.get(recent[0]["id"]) is not None
 
 
 def test_cleanup_disk_error_retains_record(paths, monkeypatch):

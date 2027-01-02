@@ -718,7 +718,6 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                 from .smart import bundle_navigation, reading_records
 
                 features = analysis["features"]
-                read_records = list(reading_records(records, features))
                 authored = source_outline
                 if source_outline and job.get("bundle"):
                     authored, _ = bundle_navigation(source_outline, [], job["bundle"], records, features)
@@ -730,39 +729,43 @@ def process_job(job_id: str, paths: Paths, device="cpu", engine_factory=None):
                         # outlines; authored outlines remain untouched.
                         authored = []
                 local = analysis["toc"]
-                deterministic = None
-                if not authored:
-                    deterministic = extract_deterministic(read_records, features)
-                    if deterministic.get("outline"):
-                        local = deterministic["outline"]
-                    analysis["bookmark_deterministic"] = {
-                        "method": deterministic.get("method"),
-                        "rows": len(deterministic.get("outline") or []),
-                        "notes": deterministic.get("notes") or [],
-                        "fallback_applied": bool(deterministic.get("fallback_applied")),
-                    }
-                    update(stage="Checking bookmark destinations")
-                    suggestions = cascade_assist(
-                        paths,
-                        db,
-                        job,
-                        read_records,
-                        features,
-                        local,
-                        deterministic=deterministic,
-                        document=doc,
-                        check=check_work,
-                        overview_for=lambda pages: bookmark_overview(doc, pages),
-                        region_for=lambda number, box, clockwise: bookmark_region(doc, number, box, clockwise),
-                    )
-                    if suggestions:
-                        analysis["bookmark_review"] = suggestions
-                        if suggestions["status"] == "applied":
-                            local = suggestions["outline"]
-                if source_outline and job.get("bundle"):
-                    outline, _ = bundle_navigation(source_outline, local, job["bundle"], records, features)
+                if profile.bookmarks:
+                    read_records = list(reading_records(records, features))
+                    deterministic = None
+                    if not authored:
+                        deterministic = extract_deterministic(read_records, features)
+                        if deterministic.get("outline"):
+                            local = deterministic["outline"]
+                        analysis["bookmark_deterministic"] = {
+                            "method": deterministic.get("method"),
+                            "rows": len(deterministic.get("outline") or []),
+                            "notes": deterministic.get("notes") or [],
+                            "fallback_applied": bool(deterministic.get("fallback_applied")),
+                        }
+                        update(stage="Checking bookmark destinations")
+                        suggestions = cascade_assist(
+                            paths,
+                            db,
+                            job,
+                            read_records,
+                            features,
+                            local,
+                            deterministic=deterministic,
+                            document=doc,
+                            check=check_work,
+                            overview_for=lambda pages: bookmark_overview(doc, pages),
+                            region_for=lambda number, box, clockwise: bookmark_region(doc, number, box, clockwise),
+                        )
+                        if suggestions:
+                            analysis["bookmark_review"] = suggestions
+                            if suggestions["status"] == "applied":
+                                local = suggestions["outline"]
+                    if source_outline and job.get("bundle"):
+                        outline, _ = bundle_navigation(source_outline, local, job["bundle"], records, features)
+                    else:
+                        outline = authored or local
                 else:
-                    outline = authored or local
+                    outline = authored
             try:
                 doc.set_toc(outline)
             except Exception:

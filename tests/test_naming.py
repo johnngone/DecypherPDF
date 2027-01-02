@@ -81,6 +81,33 @@ def test_tokens_dates_and_portable_values(paths):
     )
 
 
+def test_smart_profile_defaults_and_legacy_migration(paths):
+    from folderocr.config import builtin_profiles
+
+    smart = builtin_profiles()["smart"]
+    assert smart.color_policy == "preserve"
+    assert smart.bookmarks is True
+    assert Profile(name="Legacy").bookmarks is True
+    database = Database(paths.data / "state.sqlite3")
+    legacy = smart.model_dump()
+    legacy.pop("bookmarks")
+    legacy["color_policy"] = "auto"
+    with database.connection(True) as con:
+        con.execute(
+            "UPDATE profiles SET body=? WHERE id='smart'", (json.dumps(legacy),)
+        )
+    migrated = Database(paths.data / "state.sqlite3")
+    saved = migrated.profiles()["smart"]
+    assert saved["color_policy"] == "preserve"
+    assert saved["bookmarks"] is True
+    saved["color_policy"] = "auto"
+    migrated.save_profile("smart", Profile.model_validate(saved))
+    assert (
+        Database(paths.data / "state.sqlite3").profiles()["smart"]["color_policy"]
+        == "auto"
+    )
+
+
 def test_same_job_collision(paths, db):
     settings = db.settings()
     settings.files.originals = FileRule(destination="output")

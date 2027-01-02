@@ -1,5 +1,5 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DecypherPDF</title>
-{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css?v=agent-budget-1"><script defer src="/static/app.js?v=agent-budget-1"></script></head><body>
+{% include 'icons.html' %}<link rel="stylesheet" href="/static/app.css?v=status-1"><script defer src="/static/app.js?v=status-1"></script></head><body>
 {% include 'header.html' %}
 <main class="home">
 <aside id="left">
@@ -11,8 +11,9 @@
 <progress id="uploadBar" max="100" aria-label="Upload progress"></progress>
 </div>
 <h3>Processing</h3>
-<label>Compression<select id="compression"><option value="custom">Smart lossy</option><option value="lossless">Lossless</option></select></label>
-<label>Color<select id="color"><option value="auto">Automatic</option><option value="preserve">Preserve color</option><option value="mono">Monochrome</option></select></label>
+<label title="Smart lossy compresses images after OCR while protecting fine detail. Lossless keeps original image pixels.">Compression<select id="compression" title="Smart lossy compresses images after OCR while protecting fine detail. Lossless keeps original image pixels."><option value="custom">Smart lossy</option><option value="lossless">Lossless</option></select></label>
+<label title="Automatic keeps color where it helps. Preserve color keeps RGB scans. Monochrome converts to grayscale or black-and-white. Disabled with Lossless.">Color<select id="color" title="Automatic keeps color where it helps. Preserve color keeps RGB scans. Monochrome converts to grayscale or black-and-white. Disabled with Lossless."><option value="preserve">Preserve color</option><option value="auto">Automatic</option><option value="mono">Monochrome</option></select></label>
+<label title="Yes builds bookmarks automatically and preserves authored ones. No skips automatic bookmark extraction; authored bookmarks stay intact.">Bookmarks<select id="bookmarks" title="Yes builds bookmarks automatically and preserves authored ones. No skips automatic bookmark extraction; authored bookmarks stay intact."><option value="yes">Yes</option><option value="no">No</option></select></label>
 <p id="hint"></p>
 <h3>Output</h3>
 <div class="deliver"><i data-icon="doc"></i>Searchable PDF</div><div class="deliver"><i data-icon="archive"></i>Original .7z</div>
@@ -20,6 +21,7 @@
 <section class="library">
 <div class="top row"><h1 class="flex">History</h1><button class="mobile primary" onclick="document.body.classList.add('uploading')">+ Scan</button><label class="search"><i data-icon="search"></i><input type="search" id="search" aria-label="Search history" placeholder="Search documents"></label><button class="soft desktop" id="pause" onclick="pauseQueue()">Pause queue</button></div>
 <nav id="filters"></nav>
+<div id="trashBar" class="row" hidden><p class="flex">Deleting from Trash removes entries from this list only. Files stay on disk permanently.</p><button id="emptyTrashBtn" class="danger" onclick="emptyTrash()">Empty Trash</button></div>
 <div id="bulk" class="row" hidden></div>
 <div id="history" tabindex="0"></div>
 <footer class="row"><span id="summary" class="flex"></span><span id="capacity"></span></footer></section>

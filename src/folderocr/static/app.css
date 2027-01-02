@@ -62,6 +62,30 @@ button:disabled {
   opacity: 0.46;
   cursor: default;
 }
+select:disabled,
+input:disabled,
+textarea:disabled,
+label.disabled {
+  cursor: not-allowed;
+}
+select:disabled,
+input:disabled,
+textarea:disabled {
+  opacity: 0.55;
+  background: #f4edf5;
+}
+label.disabled {
+  color: #9a8b9d;
+}
+label[title] {
+  cursor: help;
+}
+label[title] :is(input, select, textarea) {
+  cursor: auto;
+}
+label[title] :is(input, select, textarea):disabled {
+  cursor: not-allowed;
+}
 button.primary,
 .btn.primary {
   background: var(--accent);
@@ -250,21 +274,32 @@ header {
 .dark:hover {
   background: #ffffff18;
 }
+.version {
+  color: #f3e4f1;
+  border: 1px solid #ffffff32;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
 .online {
   color: #f3e4f1;
   font-size: 13px;
 }
 .online:before {
   content: "";
-  background: #ffab76;
+  background: #5ccf7a;
   margin-right: 8px;
   border-radius: 50%;
   display: inline-block;
   width: 8px;
   height: 8px;
 }
-.online.warn:before {
-  background: #f6b968;
+.online.idle:before {
+  background: #9aa0a6;
+}
+.online.bad:before {
+  background: #ef5b5b;
 }
 main {
   flex: 1;
@@ -467,10 +502,18 @@ progress {
 #uploadProgress progress {
   width: 100%;
 }
-#bulk {
+#bulk,
+#trashBar {
   flex-wrap: wrap;
   background: var(--pale);
   padding: 8px 16px;
+}
+#trashBar {
+  border-bottom: 1px solid var(--line);
+}
+#trashBar p {
+  margin: 0;
+  min-width: 200px;
 }
 footer {
   border-top: 1px solid var(--line);
