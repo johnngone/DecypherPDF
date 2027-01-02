@@ -91,6 +91,12 @@ def test_assess_outline_and_trigger_gates():
         "quality": quality,
     }
     assert cascade.should_try_hybrid(fragmented) is True
+    indented = {
+        "outline": [[1, "Part", 1], [2, "Sub", 2]],
+        "method": "structured_toc_indented",
+        "quality": quality,
+    }
+    assert cascade.should_try_hybrid(indented) is True
 
 
 def test_offline_or_disabled_or_clean_deterministic_skips_provider(monkeypatch):
@@ -252,6 +258,44 @@ def test_model_stages_share_configured_calls_time_and_provider(monkeypatch):
     assert provider.attempt_limit == 2
     assert 0 < provider.deadline - assistant.time.monotonic() <= 5.0
     assert patch_kwargs["started_at"] == hybrid_kwargs["started_at"]
+
+
+def test_indented_toc_runs_hybrid_without_body_extract(monkeypatch):
+    paths = object()
+    records = [{"size_pt": [300, 400], "lines": []} for _ in range(3)]
+    lines = [_page("PART ONE"), _page("Alpha"), _page("Beta")]
+    seed = [[1, "PART ONE", 1], [2, "Alpha", 2]]
+    det = {"outline": seed, "method": "structured_toc_indented", "notes": []}
+    monkeypatch.setattr(assistant, "load", lambda _: _config("local"))
+    seen = {}
+
+    def fake_hybrid(**kwargs):
+        seen.update(kwargs)
+        return {
+            "outline": seed + [[2, "Beta", 3]],
+            "ok": True,
+            "budget_exhausted": False,
+            "counts": {"final_count": 3},
+        }
+
+    monkeypatch.setattr("folderocr.bookmark_hybrid.run_hybrid", fake_hybrid)
+    result = cascade.assist(
+        paths,
+        None,
+        {"id": "indented-routing", "relative": "manual.pdf"},
+        records,
+        [],
+        seed,
+        deterministic=det,
+        document=object(),
+        lines=lines,
+    )
+    assert result["method"] == "hybrid_staged"
+    assert seen["body_extract"] is False
+    assert seen["seed_outline"] == seed
+    assert seen["max_calls"] >= 1
+    # Hybrid must not be treated as the source of the printed hierarchy path.
+    assert result["outline"] == seed + [[2, "Beta", 3]]
 
 
 def test_fragmented_seed_runs_hybrid_and_rejects_dropped_seed_rows(monkeypatch):

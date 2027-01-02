@@ -7,6 +7,7 @@ file paths or persistence live here.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -15,6 +16,10 @@ WS = re.compile(r"\s+")
 NUM_PREFIX = re.compile(
     r"^\s*(?:chapter|section|part|appendix)?\s*(?:[0-9]{1,2}(?:\.[0-9]{1,3})*|[IVXLC]{1,6})[.)]?\s+",
     re.I,
+)
+RUNIN_PREFIX = re.compile(
+    r"^\s*(?:(?i:chapter|section|part|appendix)\s+)?"
+    r"(?:(?P<num>[0-9]{1,2}(?:[.,][0-9lI]{1,3})*)[.)]?|(?P<roman>[IVXLC]{1,6})[.)])\s+"
 )
 LEADER = re.compile(r"(?:\.\s*){2,}|[.·…_]{3,}")
 NON_ALNUM = re.compile(r"[^a-z0-9 ]+")
@@ -44,7 +49,7 @@ GENERIC_STRUCT = re.compile(
 
 @lru_cache(maxsize=32768)
 def norm_text(s: str) -> str:
-    s = (s or "").lower()
+    s = unicodedata.normalize("NFKC", s or "").lower()
     s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u00ad", "")
     s = LEADER.sub(" ", s)
@@ -198,7 +203,7 @@ def _starts_with_title(title: str, window_text: str) -> bool:
     if pos <= 0 or pos > len(nt) + 14:
         return False
     prefix = nw[:pos]
-    return all(ch.isdigit() or ch.isspace() for ch in prefix)
+    return all(ch.isdigit() or ch.isspace() or ch in "lI" for ch in prefix)
 
 
 def _page_metrics(lines: list[dict]):
@@ -224,27 +229,74 @@ def page_evidence(lines: list[dict], title: str, top_frac: float = 0.5) -> dict:
     def disp(ln):
         return bool(ln.get("bold")) or (med > 0 and float(ln.get("size") or 0.0) >= med * 1.3)
 
-    wins_y = []  # (text, y0, display_like)
+    def runin_prefix(text):
+        """(heading text, identifier, dotted?, display-like?) for a run-in line."""
+        match = RUNIN_PREFIX.match(text)
+        if not match:
+            return None
+        rest = text[match.end():]
+        split = re.search(r"[.:;]\s+", rest)
+        if not split:
+            return None
+        head = rest[: split.start()].strip()
+        words = head.split()
+        if not (1 <= len(words) <= 12) or len(head) > 90:
+            return None
+        if not head or not (head[0].isupper() or head[0].isdigit()):
+            return None
+        small = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"}
+        significant = [
+            w.strip(".,;:()[]")
+            for w in words
+            if len(w.strip(".,;:()[]")) >= 2
+            and w.strip(".,;:()[]").lower() not in small
+        ]
+        if not significant or not all(w[0].isupper() for w in significant):
+            return None
+        num = match.group("num") or ""
+        dotted = bool(num and re.search(r"[.,]", num))
+        return head, num or match.group("roman") or "", dotted
+
+    wins_y = []  # (text, y0, display_like, x0)
+    runin_candidates = []
     for i, ln in enumerate(sorted_lines):
-        wins_y.append((ln["text"], ln["y0"], disp(ln)))
+        x0 = float(ln.get("x0") or 0.0)
+        display = disp(ln)
+        wins_y.append((ln["text"], ln["y0"], display, x0))
+        prefix = runin_prefix(ln["text"])
+        if prefix:
+            head, _ident, dotted = prefix
+            runin_candidates.append((head, ln["y0"], display, x0, dotted))
         if i + 1 < len(sorted_lines):
             nxt = sorted_lines[i + 1]
             gap = nxt["y0"] - ln["y1"]
             if -0.008 <= gap <= 0.02 and 0.0 <= nxt["x0"] - ln["x0"] <= 0.35:
-                wins_y.append((ln["text"] + " " + nxt["text"], ln["y0"], disp(ln) or disp(nxt)))
+                wins_y.append((ln["text"] + " " + nxt["text"], ln["y0"], display or disp(nxt), x0))
             if 0.0 <= nxt["y0"] - ln["y1"] <= 0.03 and abs(nxt["x0"] - ln["x0"]) <= 0.08:
-                wins_y.append((ln["text"] + " " + nxt["text"], ln["y0"], disp(ln) or disp(nxt)))
+                wins_y.append((ln["text"] + " " + nxt["text"], ln["y0"], display or disp(nxt), x0))
                 if i + 2 < len(sorted_lines):
                     n3 = sorted_lines[i + 2]
                     if 0.0 <= n3["y0"] - nxt["y1"] <= 0.03 and abs(n3["x0"] - ln["x0"]) <= 0.08:
-                        wins_y.append((ln["text"] + " " + nxt["text"] + " " + n3["text"], ln["y0"], disp(ln) or disp(nxt) or disp(n3)))
+                        wins_y.append((ln["text"] + " " + nxt["text"] + " " + n3["text"], ln["y0"], display or disp(nxt) or disp(n3), x0))
+    runin_score = 0.0
+    runin_line, runin_y, runin_x, runin_display, runin_dotted = "", None, None, False, False
+    for head, y0, display, x0, dotted in runin_candidates:
+        if _heading_like(title, head) and _starts_with_title(title, head):
+            score = title_sim(title, head)
+            if score > runin_score:
+                runin_score = score
+                runin_line = head
+                runin_y = y0
+                runin_x = x0
+                runin_display = display
+                runin_dotted = dotted
     top_score = 0.0
-    top_line, top_y0 = "", None
+    top_line, top_y0, top_x = "", None, None
     any_score = 0.0
-    any_line, any_y0 = "", None
+    any_line, any_y0, any_x = "", None, None
     head_score = 0.0
-    head_line, head_y0 = "", None
-    for text, y0, display in wins_y:
+    head_line, head_y0, head_x = "", None, None
+    for text, y0, display, x0 in wins_y:
         # A page that merely contains a table below its prose is not a table
         # page. Allow short multi-word heading phrases through even when the
         # global table heuristic fired; strict mode's position rule still
@@ -258,24 +310,33 @@ def page_evidence(lines: list[dict], title: str, top_frac: float = 0.5) -> dict:
             continue
         sc = title_sim(title, text)
         if _starts_with_title(title, text) and sc > any_score:
-            any_score, any_line, any_y0 = sc, text, y0
+            any_score, any_line, any_y0, any_x = sc, text, y0, x0
         hl = _heading_like(title, text)
         if hl and sc > head_score:
-            head_score, head_line, head_y0 = sc, text, y0
+            head_score, head_line, head_y0, head_x = sc, text, y0, x0
         if hl and y0 <= top_frac and sc > top_score:
-            top_score, top_line, top_y0 = sc, text, y0
+            top_score, top_line, top_y0, top_x = sc, text, y0, x0
     top_region = " ".join(ln["text"] for ln in sorted_lines if ln["y0"] <= top_frac + 0.1)
     full_text = " ".join(ln["text"] for ln in sorted_lines)
     return {
         "top_score": round(top_score, 3),
         "top_line": top_line[:160],
         "top_y": top_y0,
+        "top_x": top_x,
         "any_score": round(any_score, 3),
         "any_line": any_line[:160],
         "any_y": any_y0,
+        "any_x": any_x,
         "head_score": round(head_score, 3),
         "head_line": head_line[:160],
         "head_y": head_y0,
+        "head_x": head_x,
+        "runin_score": round(runin_score, 3),
+        "runin_line": runin_line[:160],
+        "runin_y": runin_y,
+        "runin_x": runin_x,
+        "runin_display": runin_display,
+        "runin_dotted": runin_dotted,
         "top_coverage": round(coverage(title, top_region), 3),
         "full_coverage": round(coverage(title, full_text), 3),
         "table_like": table_like,
@@ -299,13 +360,33 @@ def _heading_position_ok(title: str, y, line, *, strict: bool) -> bool:
     return bool(nt) and nt == nl
 
 
-def _is_contents_listing_page(lines: list[dict]) -> bool:
-    """True when the page itself is a printed contents/index listing."""
+def _page_is_spread(lines: list[dict]) -> bool:
+    """True only when page-size metadata identifies a landscape spread."""
+    for ln in lines or []:
+        size = ln.get("_page_size")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            try:
+                width, height = float(size[0]), float(size[1])
+            except (TypeError, ValueError):
+                return False
+            return width > 1.22 * height
+    return False
+
+
+def _is_contents_listing_page(lines: list[dict], region_x=None) -> bool:
+    """True when the page itself is a printed contents/index listing.
+
+    On a known landscape spread, the listing label only applies to its own
+    horizontal region: an INDEX half on the left does not invalidate a real
+    section heading in the right half. On ordinary portrait pages (including
+    two-column index pages) the whole page remains a listing.
+    """
     ordered = sorted(
         lines or [],
         key=lambda ln: (float(ln.get("y0") or 0.0), float(ln.get("x0") or 0.0)),
     )
-    for ln in ordered[:15]:
+    labels = []
+    for ln in ordered[:40]:
         y0 = float(ln.get("y0") or 0.0)
         if y0 > 0.30:
             break
@@ -313,8 +394,16 @@ def _is_contents_listing_page(lines: list[dict]) -> bool:
         if txt in {"index", "contents", "table of contents"} or txt.startswith(
             ("table of contents", "contents ", "index ")
         ):
-            return True
-    return False
+            labels.append(float(ln.get("x0") or 0.0))
+    if not labels:
+        return False
+    if region_x is None or not _page_is_spread(lines):
+        return True
+    try:
+        rx = float(region_x)
+    except (TypeError, ValueError):
+        return True
+    return any(abs(label_x - rx) <= 0.30 for label_x in labels)
 
 
 def validate_page(lines: list[dict], title: str, strict: bool = True) -> tuple[bool, dict]:
@@ -324,6 +413,7 @@ def validate_page(lines: list[dict], title: str, strict: bool = True) -> tuple[b
     ev = page_evidence(lines, title)
     thr = 0.78 if strict else 0.68
     ok = False
+    accepted_x = None
     # A short display-like line low on the page is often a table sub-label
     # ("II. Revenue service tests") rather than the start of the section.
     # Low-page matches therefore need an exact title match (after a leading
@@ -337,15 +427,34 @@ def validate_page(lines: list[dict], title: str, strict: bool = True) -> tuple[b
         and (ev["full_coverage"] >= 0.62 or ev["head_score"] >= 0.9)
     ):
         ok = True
+        accepted_x = ev.get("head_x")
     if not ok and ev["top_score"] >= 0.8 and ev["top_coverage"] >= 0.62:
         ok = True
-    # run-in heading (merged heading + following prose) or wrapped multi-line heading
+        accepted_x = ev.get("top_x")
+    # Wrapped multi-line heading / line starting with the title.
     if not ok and ev["any_score"] >= 0.9 and ev["top_coverage"] >= 0.7:
         if _heading_position_ok(
             title, ev.get("any_y"), ev.get("any_line"), strict=strict
         ):
             ok = True
-    if ok and strict and _is_contents_listing_page(lines):
+            accepted_x = ev.get("any_x")
+    # Run-in paragraph headings (``2.4.3.1 High Voltage Divider Network. The...``)
+    # need a dotted section identifier (or display styling), may not sit at the
+    # bottom of a page unless display-styled, and are checked against the real
+    # page coverage rather than a short numbered-step prefix.
+    if (
+        not ok
+        and ev.get("runin_score", 0.0) >= 0.9
+        and ev.get("full_coverage", 0.0) >= 0.7
+        and (ev.get("runin_dotted") or ev.get("runin_display"))
+        and (
+            float(ev.get("runin_y") if ev.get("runin_y") is not None else 1.0) <= 0.82
+            or ev.get("runin_display")
+        )
+    ):
+        ok = True
+        accepted_x = ev.get("runin_x")
+    if ok and strict and _is_contents_listing_page(lines, accepted_x):
         # A contents/index entry is not a body section destination. Allow
         # bookmarks that intentionally name the contents/index page itself.
         nt = norm_text(title)
@@ -510,9 +619,26 @@ def accept_lenient(ev: dict, confidence: str = "medium") -> bool:
 def lenient_destination(lines: list[dict], title: str, ev: dict) -> bool:
     """Lenient evidence still may not point at a low table label or a
     contents/index listing for a body section."""
-    if not accept_lenient(ev, "medium"):
+    runin_ok = (
+        ev.get("runin_score", 0.0) >= 0.9
+        and ev.get("full_coverage", 0.0) >= 0.7
+        and (ev.get("runin_dotted") or ev.get("runin_display"))
+        and (
+            float(ev.get("runin_y") if ev.get("runin_y") is not None else 1.0) <= 0.82
+            or ev.get("runin_display")
+        )
+    )
+    if not runin_ok and not accept_lenient(ev, "medium"):
         return False
-    if _is_contents_listing_page(lines):
+    if runin_ok:
+        region_x = ev.get("runin_x")
+    else:
+        region_x = (
+            ev.get("head_x")
+            if ev.get("head_score", 0.0) >= 0.62
+            else (ev.get("top_x") if ev.get("top_score", 0.0) >= 0.72 else ev.get("any_x"))
+        )
+    if _is_contents_listing_page(lines, region_x):
         nt = norm_text(title)
         if not any(word in nt for word in ("index", "contents")):
             return False

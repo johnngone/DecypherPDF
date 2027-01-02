@@ -148,6 +148,104 @@ def test_validate_page_rejects_low_table_label_and_contents_listing():
     assert V.validate_page(index_page, "Index", strict=True)[0] is True
 
 
+def test_validate_page_accepts_runin_numbered_heading_and_ocr_ident():
+    runin = [
+        line("Some prose before the heading on this page.", 0.2, x1=0.9),
+        line(
+            "2.4.3.1 High Voltage Divider Network. The high voltage divider network is divided into two networks.",
+            0.46,
+            x1=0.92,
+        ),
+        line("The upper divider and lower divider sit in series.", 0.50, x1=0.9),
+    ]
+    ok, ev = V.validate_page(runin, "2.4.3.1 High Voltage Divider Network", strict=True)
+    assert ok is True
+    assert ev["any_score"] >= 0.9
+
+    single_word = [
+        line(
+            "1.5.5 FUSES. The converter contains two fuseholders and a circuit breaker.",
+            0.28,
+            x1=0.9,
+        )
+    ]
+    assert V.validate_page(single_word, "1.5.5 Fuses", strict=True)[0] is True
+
+    ocr_ident = [
+        line(
+            "2.4.l.2 Auxiliary Mode. In the auxiliary mode the ac voltage regulator responds.",
+            0.62,
+            x1=0.9,
+        )
+    ]
+    assert V.validate_page(ocr_ident, "2.4.1.2 Auxiliary Mode", strict=True)[0] is True
+
+    # Mid-page prose that merely starts with the title is not a heading.
+    prose = [
+        line(
+            "Battery charger output is limited by the thermal protection circuit at high ambient temperatures.",
+            0.65,
+            x1=0.9,
+        )
+    ]
+    assert V.validate_page(prose, "Battery Charger", strict=True)[0] is False
+
+    # A low-page numbered step is not a section heading, even with a dotted-style title.
+    low_step = [
+        line("1. Remove the top cover. Lift it straight up to clear the housing.", 0.80, x1=0.9)
+    ]
+    assert V.validate_page(low_step, "Remove the Top Cover", strict=True)[0] is False
+    low_dotted_step = [
+        line("2.1. Remove the top cover. Lift it straight up to clear the housing.", 0.80, x1=0.9)
+    ]
+    assert V.validate_page(low_dotted_step, "Remove the Top Cover", strict=True)[0] is False
+
+    # Ordinary words beginning with roman-numeral letters are not identifiers.
+    civil = [
+        line(
+            "Civil Defence Handbook. The handbook covers emergency planning procedures.",
+            0.30,
+            x1=0.9,
+        )
+    ]
+    assert V.validate_page(civil, "Defence Handbook", strict=True)[0] is False
+
+
+def test_validate_page_index_rule_is_region_aware_on_spreads():
+    lines = [
+        line("INDEX", 0.08, size=18.0, bold=True, x0=0.02, x1=0.10),
+        line("MAGNET VALVE VOLTAGE", 0.14, x0=0.25, x1=0.6),
+        line(
+            '"A-1\' TYPE MAGNET VALVES',
+            0.09,
+            size=16.0,
+            bold=True,
+            x0=0.54,
+            x1=0.80,
+        ),
+        line("Fig. & No. Pc.No. Parts Name", 0.16, x0=0.55, x1=0.85),
+    ]
+    for ln in lines:
+        ln["_page_size"] = (1224.0, 792.0)
+    assert V.validate_page(lines, '"A-1\' TYPE MAGNET VALVES', strict=True)[0] is True
+    # An index entry on the left half is still rejected for a left-half title.
+    lines.append(line("Motor", 0.30, x0=0.08, x1=0.20))
+    assert V.validate_page(lines, "Motor", strict=True)[0] is False
+
+    # Without spread geometry, an INDEX label still covers the whole page even
+    # if the entry is far to the right (ordinary single-column or two-column
+    # index pages on portrait paper).
+    for page_size in (None, (612.0, 792.0)):
+        portrait = [
+            line("INDEX", 0.08, size=18.0, bold=True, x0=0.05, x1=0.15),
+            line("Motor", 0.30, x0=0.45, x1=0.60, size=16.0, bold=True),
+        ]
+        if page_size:
+            for ln in portrait:
+                ln["_page_size"] = page_size
+        assert V.validate_page(portrait, "Motor", strict=True)[0] is False
+
+
 def test_validate_destination_accept_reject_rules():
     pages = [
         [

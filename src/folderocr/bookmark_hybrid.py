@@ -319,6 +319,7 @@ def _text_lines_from_open_doc(doc) -> list[list[dict]]:
                         "y1": round(float(y1) / height, 4),
                         "size": round(float(first.get("size", 0.0)), 1),
                         "bold": bool("bold" in font.lower() or int(first.get("flags", 0)) & 16),
+                        "_page_size": (width, height),
                     }
                 )
         pages.append(out)
@@ -337,7 +338,7 @@ def text_layer_lines(doc) -> list[list[dict]]:
 # ---------------------------------------------------------------------------
 # deterministic prep (in-memory)
 # ---------------------------------------------------------------------------
-def _row_dict(row, resolved_page=None) -> dict:
+def _row_dict(row, resolved_page=None, hierarchy=None) -> dict:
     folio = getattr(row, "folio", None)
     if folio and folio[0] == "int":
         folio_s = str(folio[1])
@@ -347,6 +348,7 @@ def _row_dict(row, resolved_page=None) -> dict:
         folio_s = str(folio[1])
     else:
         folio_s = None
+    evidence = (hierarchy or {}).get(id(row)) or {}
     return {
         "source": getattr(row, "source", None),
         "ident": getattr(row, "ident", ""),
@@ -355,6 +357,12 @@ def _row_dict(row, resolved_page=None) -> dict:
         "folio_kind": folio[0] if folio else None,
         "level_hint": getattr(row, "level_hint", 0),
         "y": round(float(getattr(row, "y", 0.0) or 0.0), 4),
+        "x_title": round(float(getattr(row, "x_title", 0.0) or 0.0), 4),
+        "level": evidence.get("level"),
+        "level_source": evidence.get("source"),
+        "row_id": evidence.get("row_id"),
+        "parent_id": evidence.get("parent_id"),
+        "parent_title": evidence.get("parent_title"),
         "resolved_page": resolved_page,
     }
 
@@ -371,13 +379,20 @@ def build_prep(records, features, *, title: str = "", base_outline=None, pages=N
     n = int(pages) if pages else len(records)
     views = det.page_views(records)
     structured = det.extract_structured({"records": records, "features": features})
-    det_outline, det_method, det_notes = det.extract_v2(records, features)
+    det_outline, det_method, det_notes = det.extract_v2(
+        records, features, structured=structured
+    )
     toc_pages_det = [(int(p), int(h)) for p, h in det.detect_toc_pages(views)]
     rows = structured["rows"] if structured else []
     resolved = structured["resolved"] if structured else []
+    hierarchy = structured.get("hierarchy", {}) if structured else {}
     res_map = {id(row): page for row, page in resolved}
-    row_dicts = [_row_dict(row, res_map.get(id(row))) for row in rows]
-    unresolved = [_row_dict(row) for row in rows if id(row) not in res_map]
+    row_dicts = [_row_dict(row, res_map.get(id(row)), hierarchy) for row in rows]
+    unresolved = [
+        _row_dict(row, hierarchy=hierarchy)
+        for row in rows
+        if id(row) not in res_map
+    ]
     index = structured["index"] if structured else None
     int_map = {str(k): int(v) for k, v in sorted(index.int_map.items())} if index else {}
     comp_map = {
@@ -387,6 +402,18 @@ def build_prep(records, features, *, title: str = "", base_outline=None, pages=N
         k: [[int(x[0]), int(x[1])] for x in v] for k, v in index.comp_anchors.items()
     } if index else {}
     base = [list(r) for r in base_outline] if base_outline is not None else [list(r) for r in (det_outline or [])]
+    tree_outline = [list(r) for r in (structured.get("tree_outline") or [])] if structured else []
+    tree_row_ids = list(structured.get("tree_row_ids") or []) if structured else []
+    base_row_ids = (
+        tree_row_ids
+        if (
+            det_method == "structured_toc_indented"
+            and tree_outline
+            and base == tree_outline
+            and len(tree_row_ids) == len(base)
+        )
+        else None
+    )
     return {
         "title": title or "",
         "pages": n,
@@ -394,6 +421,11 @@ def build_prep(records, features, *, title: str = "", base_outline=None, pages=N
         "structured": {
             "n_rows": len(rows),
             "n_resolved": len(resolved),
+            "rows": row_dicts,
+        },
+        "printed_tree": {
+            "trusted": bool(base_row_ids),
+            "row_ids": base_row_ids or [],
             "rows": row_dicts,
         },
         "unresolved": unresolved,
@@ -418,6 +450,75 @@ def normalize_levels(outline: list[list]) -> list[list]:
             lev = out[-1][0] + 1
         out.append([lev, title, int(page)])
     return out
+
+
+def _emit_printed_tree(outline, meta, nodes) -> list[list]:
+    """Emit merged rows with trusted printed rows in their printed tree.
+
+    Non-printed additions keep their current linear parent. Printed rows use
+    their printed parent ordinal, climbing past unresolved/deleted ancestors.
+    """
+    if not outline:
+        return []
+    n = len(outline)
+    parent: list[int | None] = [None] * n
+    stack: list[int] = []
+    for i, row in enumerate(outline):
+        level = int(row[0])
+        while stack and int(outline[stack[-1]][0]) >= level:
+            stack.pop()
+        parent[i] = stack[-1] if stack else None
+        stack.append(i)
+    idx_by_pid = {
+        meta[i].get("printed_id"): i
+        for i in range(n)
+        if meta[i].get("printed_id") is not None
+    }
+    for i in range(n):
+        pid = meta[i].get("printed_id")
+        if pid is None:
+            continue
+        ancestor = meta[i].get("printed_parent_id")
+        seen = set()
+        resolved_parent = None
+        while ancestor is not None and ancestor not in seen:
+            seen.add(ancestor)
+            if ancestor in idx_by_pid and idx_by_pid[ancestor] != i:
+                resolved_parent = idx_by_pid[ancestor]
+                break
+            node = nodes.get(ancestor) or {}
+            ancestor = node.get("parent_id")
+        parent[i] = resolved_parent
+    children: dict[int, list[int]] = defaultdict(list)
+    roots: list[int] = []
+    for i in range(n):
+        p = parent[i]
+        if p is None:
+            roots.append(i)
+        else:
+            children[p].append(i)
+    ordered: list[tuple[int, int]] = []
+    visiting = set()
+
+    def visit(i: int, depth: int) -> None:
+        if i in visiting:
+            return
+        visiting.add(i)
+        ordered.append((i, min(depth, 6)))
+        for child in children.get(i, []):
+            visit(child, depth + 1)
+
+    for root in roots:
+        visit(root, 1)
+    if len(ordered) < n:
+        emitted = {i for i, _depth in ordered}
+        for i in range(n):
+            if i not in emitted:
+                ordered.append((i, 1))
+    return [
+        [max(1, min(depth, 6)), str(outline[i][1]), int(outline[i][2])]
+        for i, depth in ordered
+    ]
 
 
 def _clean_base_outline(outline) -> list[list]:
@@ -448,7 +549,7 @@ def _seed_copy(seed_outline) -> list[list]:
     return out
 
 
-def verify_outline(outline, pages: int) -> dict:
+def verify_outline(outline, pages: int, *, allow_page_steps: bool = False) -> dict:
     """In-memory structural verification of an outline against ``pages``."""
     rows = list(outline or [])
     pages_ok = True
@@ -486,7 +587,13 @@ def verify_outline(outline, pages: int) -> dict:
         prev_level = level
         levels[str(level)] = levels.get(str(level), 0) + 1
     level_counts = {k: v for k, v in sorted(levels.items(), key=lambda kv: int(kv[0]))}
-    valid = bool(rows) and pages_ok and levels_ok and titles_ok and sorted_ok
+    valid = (
+        bool(rows)
+        and pages_ok
+        and levels_ok
+        and titles_ok
+        and (sorted_ok or allow_page_steps)
+    )
     return {
         "ok": valid,
         "valid": valid,
@@ -725,6 +832,32 @@ class HybridAgent:
             self.records, self.features, title=self.title, base_outline=_clean_base_outline(seed_outline)
         )
         self.n = int(self.prep.get("pages") or len(self.records))
+        self.printed_by_key, self.printed_by_title = self._printed_hierarchy_maps()
+        printed_tree = self.prep.get("printed_tree") or {}
+        self.printed_tree_trusted = bool(printed_tree.get("trusted"))
+        self.printed_tree_row_ids = list(printed_tree.get("row_ids") or [])
+        self.printed_tree_nodes = {
+            row.get("row_id"): row
+            for row in (printed_tree.get("rows") or [])
+            if row.get("row_id") is not None
+        }
+        if not (
+            self.printed_tree_trusted
+            and len(self.printed_tree_row_ids) == len(self.prep.get("v2_outline") or [])
+        ):
+            self.printed_tree_trusted = False
+        if not self.printed_tree_trusted:
+            # Printed indentation maps are only authoritative for a trusted tree;
+            # page-sorted fallback paths must not re-apply them after reordering.
+            self.printed_by_key, self.printed_by_title = {}, {}
+        self.indented_fallback = bool(
+            not self.printed_tree_trusted
+            and any(
+                row.get("level_source") == "indent"
+                for row in ((self.prep.get("structured") or {}).get("rows") or [])
+            )
+        )
+        self._printed_page_views = None
         self.budget_exhausted = False
         self.run_t0 = float(started_at) if started_at is not None else time.monotonic()
         self.local_calls = 0
@@ -764,6 +897,115 @@ class HybridAgent:
         if self.renderer is not None:
             self.renderer.close()
             self.renderer = None
+
+    # ------------------------------------------------------------------ printed hierarchy
+    def _printed_hierarchy_maps(self):
+        """Printed-TOC indentation evidence for seed/new rows.
+
+        Only rows whose hierarchy comes from reliable printed indentation are
+        included. Their level and parent are locked against model reparenting.
+        """
+        by_key = {}
+        by_title: dict[str, list[dict]] = defaultdict(list)
+        rows = ((self.prep.get("structured") or {}).get("rows")) or []
+        for row in rows:
+            if row.get("level_source") != "indent":
+                continue
+            level = _as_int(row.get("level"))
+            title = V.clean_ws(row.get("title") or "")
+            nt = V.norm_title(title)
+            if level is None or not nt or not (1 <= level <= 6):
+                continue
+            page = _as_int(row.get("resolved_page"))
+            entry = {
+                "level": int(level),
+                "parent_title": row.get("parent_title"),
+                "title": title,
+                "page": page,
+                "row_id": row.get("row_id"),
+                "parent_id": row.get("parent_id"),
+            }
+            if page:
+                key = (nt, page)
+                if key in by_key:
+                    prev = by_key[key]
+                    if prev is not None and (
+                        prev.get("level"), prev.get("parent_title")
+                    ) != (entry["level"], entry["parent_title"]):
+                        # Ambiguous duplicate printed row for the same page:
+                        # refuse to lock either depth.
+                        by_key[key] = None
+                else:
+                    by_key[key] = entry
+            by_title[nt].append(entry)
+        unique = {}
+        for nt, entries in by_title.items():
+            variants = {(e["level"], e["parent_title"]) for e in entries}
+            if len(variants) == 1:
+                unique[nt] = entries[0]
+        return by_key, unique
+
+    def _printed_page_has_heading(self, title, page) -> bool:
+        if not (1 <= int(page) <= self.n):
+            return False
+        if self._printed_page_views is None:
+            self._printed_page_views = det.page_views(self.records)
+        return (
+            det._standalone_heading_hit(
+                title, self._printed_page_views, int(page), max_y=0.95
+            )
+            is not None
+        )
+
+    def _find_printed_heading_page(self, title, current_page) -> int | None:
+        if self._printed_page_views is None:
+            self._printed_page_views = det.page_views(self.records)
+        toc_pages = {int(p) for p, _half in self.prep.get("det_toc_pages", [])}
+        nt = V.norm_title(title)
+        other_occurrences = {
+            _as_int(node.get("resolved_page"))
+            for node in self.printed_tree_nodes.values()
+            if V.norm_title(node.get("title") or "") == nt
+            and _as_int(node.get("resolved_page")) not in (None, current_page)
+        }
+        lo = max(1, int(current_page) - 12)
+        hi = min(self.n, int(current_page) + 12)
+        best = None
+        for page in range(lo, hi + 1):
+            if (
+                page == current_page
+                or page in toc_pages
+                or page in other_occurrences
+            ):
+                continue
+            hit = det._standalone_heading_hit(
+                title, self._printed_page_views, page, max_y=0.95
+            )
+            if hit is None:
+                continue
+            key = (abs(page - int(current_page)), -hit[0], page)
+            if best is None or key < best[0]:
+                best = (key, page)
+        return best[1] if best is not None else None
+
+    def _printed_entry(self, title, page=None):
+        nt = V.norm_title(title)
+        if not nt:
+            return None
+        page_no = _as_int(page)
+        if page_no is not None:
+            key = (nt, page_no)
+            if key in self.printed_by_key:
+                return self.printed_by_key[key]
+        entry = self.printed_by_title.get(nt)
+        if entry is None:
+            return None
+        # A title-only fallback is safe only when the printed destination is
+        # unknown or agrees with the requested page (duplicate titles at
+        # different TOC levels/pages must not borrow each other's depth).
+        if page_no is None or entry.get("page") is None or int(entry["page"]) == int(page_no):
+            return entry
+        return None
 
     # ------------------------------------------------------------------ utils
     def _emit_progress(self, text: str) -> None:
@@ -2013,17 +2255,80 @@ class HybridAgent:
         for i, (lev, title, page) in enumerate(v2):
             dec = dec_by_idx.get(i, {})
             action = dec.get("action", "keep")
+            tree_id = self.printed_tree_row_ids[i] if self.printed_tree_trusted else None
+            tree_node = self.printed_tree_nodes.get(tree_id) if tree_id is not None else None
             if "<deleted>" in str(title).lower() or V.norm_title(title) == "deleted":
                 patch_ops.append({"op": "delete", "id": i, "title": title, "page": page, "reason": "deleted_marker"})
                 continue
-            if action == "delete":
-                patch_ops.append({"op": "delete", "id": i, "title": title, "page": page, "reason": dec.get("reason", "resolution_failed")})
-                continue
             new_page = page
+            if action == "delete":
+                # Trusted printed rows remain in the skeleton; resolution can
+                # correct their destination, not silently drop them.
+                if tree_node is None or not (1 <= int(page) <= n):
+                    patch_ops.append({"op": "delete", "id": i, "title": title, "page": page, "reason": dec.get("reason", "resolution_failed")})
+                    continue
+                if not self._printed_page_has_heading(title, page):
+                    found_page = self._find_printed_heading_page(title, page)
+                    if found_page is not None:
+                        new_page = found_page
+                        patch_ops.append({
+                            "op": "move", "id": i, "title": title,
+                            "from_page": page, "to_page": found_page,
+                            "reason": "printed_heading_correction",
+                        })
             if action == "move" and dec.get("new_page"):
-                new_page = int(dec["new_page"])
-                patch_ops.append({"op": "move", "id": i, "title": title, "from_page": page, "to_page": new_page, "reason": dec.get("decision", "")})
-            base.append({"level": int(lev), "title": title, "page": new_page, "origin": "v2", "v2_index": i, "locked": False})
+                candidate_page = int(dec["new_page"])
+                duplicate_occurrence = False
+                if tree_node is not None:
+                    nt = V.norm_title(title)
+                    duplicate_occurrence = any(
+                        node.get("row_id") != tree_id
+                        and V.norm_title(node.get("title") or "") == nt
+                        and _as_int(node.get("resolved_page")) == candidate_page
+                        for node in self.printed_tree_nodes.values()
+                    )
+                    if self._printed_page_has_heading(title, page):
+                        duplicate_occurrence = True
+                if duplicate_occurrence:
+                    rejected_ops.append({
+                        "op": "move", "id": i, "title": title,
+                        "from_page": page, "to_page": candidate_page,
+                        "reject_reason": "printed_duplicate_occurrence",
+                    })
+                else:
+                    new_page = candidate_page
+                    patch_ops.append({"op": "move", "id": i, "title": title, "from_page": page, "to_page": new_page, "reason": dec.get("decision", "")})
+            printed = self._printed_entry(title, new_page)
+            row_level = int(lev)
+            locked = False
+            printed_parent = printed.get("parent_title") if printed else None
+            if tree_node is not None:
+                node_level = _as_int(tree_node.get("level"))
+                if node_level is not None and node_level != row_level:
+                    patch_ops.append({
+                        "op": "reparent", "id": i, "title": title,
+                        "from_level": row_level, "to_level": node_level,
+                        "reason": "printed_tree_ordinal",
+                    })
+                    row_level = node_level
+                locked = True
+                printed_parent = tree_node.get("parent_title")
+            elif printed is not None:
+                if int(printed["level"]) != row_level:
+                    patch_ops.append({
+                        "op": "reparent", "id": i, "title": title,
+                        "from_level": row_level, "to_level": int(printed["level"]),
+                        "reason": "printed_toc_indent",
+                    })
+                    row_level = int(printed["level"])
+                locked = True
+            base.append({
+                "level": row_level, "title": title, "page": new_page,
+                "origin": "v2", "v2_index": i, "locked": locked,
+                "printed_parent": printed_parent,
+                "printed_id": tree_id if tree_node is not None else None,
+                "printed_parent_id": tree_node.get("parent_id") if tree_node is not None else None,
+            })
 
         new_acc = [dict(r) for r in res["new_accepted"] if 1 <= int(r.get("page", 0)) <= n]
         new_acc = [r for r in new_acc if "<deleted>" not in str(r.get("title", "")).lower() and V.norm_title(r.get("title", "")) != "deleted"]
@@ -2046,13 +2351,28 @@ class HybridAgent:
             if best_k is not None and best_sim >= 0.82:
                 consumed.add(best_k)
                 nr = new_acc[best_k]
-                # flat v2 outlines can inherit hierarchy from the printed TOC/body extraction
-                if v2_flat and nr.get("src_page") is not None and int(nr["level"]) > int(b["level"]):
+                # Flat outlines can inherit hierarchy from the printed TOC/body
+                # extraction. A moved row whose title was in the printed TOC also
+                # uses the extracted level for its new destination (the original
+                # occurrence may have had a different depth/parent).
+                printed_title = V.norm_title(b["title"]) in self.printed_by_title
+                printed_for_new = self._printed_entry(b["title"], b["page"])
+                proposed_level = (
+                    int(printed_for_new["level"])
+                    if printed_for_new is not None
+                    else int(nr["level"])
+                )
+                if (
+                    ((v2_flat and not self.indented_fallback) or printed_title or printed_for_new is not None)
+                    and not b.get("locked")
+                    and nr.get("src_page") is not None
+                    and proposed_level > int(b["level"])
+                ):
                     patch_ops.append({
                         "op": "reparent", "id": b["v2_index"], "title": b["title"],
-                        "from_level": b["level"], "to_level": int(nr["level"]), "reason": "printed_toc_indent",
+                        "from_level": b["level"], "to_level": proposed_level, "reason": "printed_toc_indent",
                     })
-                    b["level"] = int(nr["level"])
+                    b["level"] = proposed_level
                     b["locked"] = True
                 # fill a truncated v2 title from the visual extraction when it is clearly a longer prefix extension
                 bt, nt = V.norm_title(b["title"]), V.norm_title(nr["title"])
@@ -2119,14 +2439,20 @@ class HybridAgent:
                     break
             else:
                 pos = 0
+            printed = self._printed_entry(row["title"], row["page"])
             merged.insert(pos, {
-                "level": int(row["level"]), "title": row["title"], "page": int(row["page"]), "origin": "new",
-                "new_row": row, "locked": row.get("src_page") is not None,
+                "level": int(printed["level"]) if printed else int(row["level"]),
+                "title": row["title"], "page": int(row["page"]), "origin": "new",
+                "new_row": row,
+                "locked": bool(printed) or row.get("src_page") is not None,
+                "printed_parent": printed.get("parent_title") if printed else None,
+                "printed_id": printed.get("row_id") if printed else None,
+                "printed_parent_id": printed.get("parent_id") if printed else None,
             })
         # keep added rows inside an existing sub-tree from accidentally becoming top-level
         for j in range(1, len(merged) - 1):
             m = merged[j]
-            if m["origin"] == "new" and m["level"] == 1:
+            if m["origin"] == "new" and m["level"] == 1 and not m.get("locked"):
                 prev, nxt = merged[j - 1], merged[j + 1]
                 if prev["level"] >= 2 and nxt["level"] >= 2 and int(prev["page"]) <= int(m["page"]) <= int(nxt["page"]) + 1:
                     m["level"] = max(2, min(prev["level"], nxt["level"]))
@@ -2142,6 +2468,7 @@ class HybridAgent:
                 })
 
         outline = [[m["level"], m["title"], m["page"]] for m in merged]
+        meta = list(merged)
         locked_ids = {i for i, m in enumerate(merged) if m.get("locked")}
 
         # ---- bounded model patch review (reparent/rename/delete)
@@ -2190,6 +2517,7 @@ class HybridAgent:
                     rejected_ops.append({**op, "reject_reason": "bad_id"})
                     continue
                 lev, title, page = outline[i]
+                printed_row = (meta[i] or {}).get("printed_id") is not None
                 reason = None
                 if V.is_junk_title(title) or "<deleted>" in title.lower():
                     reason = "junk_title"
@@ -2197,19 +2525,26 @@ class HybridAgent:
                     reason = "caption_like"
                 elif not (1 <= page <= n):
                     reason = "bad_page"
-                else:
+                elif not printed_row:
                     ok, _ev = V.validate_page(self.flines[page - 1], title, strict=True)
                     if not ok:
                         reason = "weak_evidence"
                 if reason:
                     patch_ops.append({"op": "delete", "id": i, "title": title, "page": page, "reason": f"qwen_review:{reason}"})
                     outline[i] = None
+                    meta[i] = None
+                elif printed_row:
+                    rejected_ops.append({**op, "reject_reason": "printed_row_preserved"})
                 else:
                     rejected_ops.append({**op, "reject_reason": "validated_entry_preserved"})
             outline = [r for r in outline if r is not None]
+            meta = [m for m in meta if m is not None]
 
-        outline = sorted(outline, key=lambda r: r[2])  # stable: keep reading order within a page
-        outline = normalize_levels([[int(lev), str(title), int(page)] for lev, title, page in outline])
+        if self.printed_tree_trusted:
+            outline = _emit_printed_tree(outline, meta, self.printed_tree_nodes)
+        else:
+            outline = sorted(outline, key=lambda r: r[2])  # stable: keep reading order within a page
+            outline = normalize_levels([[int(lev), str(title), int(page)] for lev, title, page in outline])
         out = {
             "outline": outline,
             "patch_ops": patch_ops,
@@ -2245,7 +2580,9 @@ class HybridAgent:
         if not provider_ok:
             # Zero budget or provider failure: the seed outline is returned untouched.
             outline = [list(r) for r in self.seed_raw]
-        verify = verify_outline(outline, self.n)
+        verify = verify_outline(
+            outline, self.n, allow_page_steps=self.printed_tree_trusted
+        )
         stats = _stats_dict(getattr(self.client, "stats", None))
         counts = {
             "pages": self.n,
@@ -2331,7 +2668,11 @@ def _failure_result(seed_copy, n_pages, started, error, agent=None) -> dict:
         "seed_outline": [list(r) for r in seed_copy],
         "stats": _stats_dict(getattr(getattr(agent, "client", None), "stats", None)),
         "counts": {},
-        "verify": verify_outline(outline, n_pages),
+        "verify": verify_outline(
+            outline,
+            n_pages,
+            allow_page_steps=bool(getattr(agent, "printed_tree_trusted", False)),
+        ),
         "budget_exhausted": bool(getattr(agent, "budget_exhausted", False)),
         "ok": False,
         "seconds": round(time.monotonic() - started, 2),

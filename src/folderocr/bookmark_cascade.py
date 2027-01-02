@@ -71,6 +71,7 @@ def _lines_from_records(records):
                     "y1": round(max(ys) / height, 4),
                     "size": round(max(1.0, line_height), 1),
                     "bold": False,
+                    "_page_size": (width, height),
                 }
             )
         out.append(lines)
@@ -114,6 +115,7 @@ def lines_from_document(doc, records=()):
                             "y1": round(float(y1) / height, 4),
                             "size": size,
                             "bold": bold,
+                            "_page_size": (width, height),
                         }
                     )
             pages.append(lines)
@@ -539,6 +541,7 @@ def should_try_hybrid(result, after_patch=False):
         "major_headings_over_fragmented_toc",
         "major_headings",
         "structured_toc_flat",
+        "structured_toc_indented",
     }:
         return True
     if method == "none" and quality.get("rows", 0) == 0:
@@ -661,6 +664,7 @@ def assist(
         "major_headings_over_fragmented_toc",
         "major_headings",
         "structured_toc_flat",
+        "structured_toc_indented",
     }
     if not quality["weak"] and not fragmented:
         return None
@@ -829,6 +833,7 @@ def assist(
             body_extract = method not in {
                 "structured_toc",
                 "structured_toc_flat",
+                "structured_toc_indented",
                 "overhaul_process_manual",
                 "major_headings_over_fragmented_toc",
             }

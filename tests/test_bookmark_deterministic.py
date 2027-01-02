@@ -596,3 +596,579 @@ def test_fallback_gate_requires_three_foldout_pages():
     assert result["method"] == result["v2_method"] == "none"
     assert result["outline"] == []
     assert result["diagnostics"] == {}
+
+
+def test_unnumbered_printed_toc_keeps_indentation_hierarchy():
+    toc_page = record(
+        [
+            line("TABLE OF CONTENTS", 200, 60, 150),
+            line("PART ONE", 50, 120, 80),
+            line("2", 540, 120, 8),
+            line("Alpha", 70, 140, 40),
+            line("2", 540, 140, 8),
+            line("One", 90, 160, 30),
+            line("2", 540, 160, 8),
+            line("Beta", 70, 180, 40),
+            line("3", 540, 180, 8),
+            line("PART TWO", 50, 200, 80),
+            line("4", 540, 200, 8),
+            line("Gamma", 70, 220, 50),
+            line("4", 540, 220, 8),
+        ]
+    )
+    records = [
+        toc_page,
+        record(
+            [
+                line("PART ONE", 60, 70, 100),
+                line("Alpha", 60, 100, 60),
+                line("One", 60, 130, 40),
+            ]
+        ),
+        record([line("Beta", 60, 70, 60)]),
+        record(
+            [
+                line("PART TWO", 60, 70, 100),
+                line("Gamma", 60, 100, 70),
+            ]
+        ),
+    ]
+    features = [
+        {"size": [612, 792], "folio": None, "kind": "page"},
+        {"size": [612, 792], "folio": 2, "kind": "page"},
+        {"size": [612, 792], "folio": 3, "kind": "page"},
+        {"size": [612, 792], "folio": 4, "kind": "page"},
+    ]
+    structured = v2.extract_structured({"records": records, "features": features})
+    assert structured is not None
+    assert structured["outline"] == [
+        [1, "Cover", 1],
+        [1, "PART ONE", 2],
+        [2, "Alpha", 2],
+        [3, "One", 2],
+        [2, "Beta", 3],
+        [1, "PART TWO", 4],
+        [2, "Gamma", 4],
+    ]
+    # Numbered/digit-led titles are not misread as section identifiers.
+    assert v2._split_heading_ident("2.4.l.2 Auxiliary Mode") == (
+        "2.4.1.2",
+        "Auxiliary Mode",
+    )
+    assert v2._split_heading_ident("5G Networks") == (None, "5G Networks")
+
+
+def test_runin_numbered_heading_repairs_off_by_one_toc_page():
+    rows = [
+        v2.TocRow(2, 0, 0.2, "2.4.2", "GTO Thyristor Stack", ("composite", "2", 10), 0.2, ""),
+    ]
+    pages = [
+        record([line("Cover", 100, 100, 80)]),
+        record([line("2.4.2 GTO Thyristor Stack", 60, 300, 200)]),
+        record(
+            [
+                line("The GTO thyristor stack is described in the following prose.", 60, 200, 400),
+                line("Other body text continues here without the section heading.", 60, 230, 400),
+            ]
+        ),
+    ]
+    views = v2.page_views(pages)
+    repaired = v2._repair_structured_destinations(
+        [(rows[0], 3)], views, len(pages), set()
+    )
+    assert repaired[0][1] == 2
+    assert v2._runin_heading_prefix(
+        "2.4.3.1 High Voltage Divider Network. The high voltage divider"
+    ) == "2.4.3.1 High Voltage Divider Network"
+
+
+def _spread_record(lines):
+    return record([line(text, x, y, width) for text, x, y, width in lines], size=(1200, 800))
+
+
+def test_spread_headings_suppress_repeated_mastheads_and_fullwidth_duplicates():
+    pages = [
+        _spread_record(
+            [
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 50, 70, 260),
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 650, 70, 260),
+            ]
+        ),
+        _spread_record(
+            [
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 50, 70, 260),
+                ("WILSON TROLLEY CATCHER PARTS", 80, 140, 220),
+                ("ELECTRIC SER\uff36ICE SUPPLIES COMPANY", 650, 70, 260),
+                ("THE KNUTSON TROLLEY RETRIEVER", 650, 140, 240),
+            ]
+        ),
+        _spread_record(
+            [
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 50, 70, 260),
+                ("KNUTSON RETRIEVER PARTS", 80, 140, 220),
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 650, 70, 260),
+                ("KNUTSON RETRIEVER PARTS", 650, 140, 220),
+            ]
+        ),
+        _spread_record(
+            [
+                ("ELECTRIC SERVICE", 50, 70, 120),
+                ("SUPPLIES COMPANY", 50, 82, 150),
+                ("THE PEERLESS TROLLEY RETRIEVER", 80, 140, 240),
+                ("ELECTRIC SERVICE SUPPLIES COMPANY", 650, 70, 260),
+                ("PEERLESS RETRIEVER PARTS", 650, 140, 200),
+            ]
+        ),
+    ]
+    features = [{"kind": "cover" if i == 0 else "page"} for i in range(len(pages))]
+    outline = v2.spread_heading_outline(pages, features, v2.page_views(pages))
+    titles = [row[1] for row in outline]
+    assert "Cover" in titles
+    assert not any("Supplies Company" in t or "SUPPLIES COMPANY" in t for t in titles)
+    assert "The Knutson Trolley Retriever" in titles
+    assert "The Peerless Trolley Retriever" in titles
+    assert titles.count("Knutson Retriever Parts") == 1
+
+
+def test_printed_indentation_ignores_page_margin_shift_and_tiny_outliers():
+    # Page 2 and page 3 have different left margins; that is not a hierarchy.
+    shifted = [
+        v2.TocRow(2, 0, 0.20, "", f"Page two entry {i}", ("int", i + 2), 0.154, "")
+        for i in range(5)
+    ] + [
+        v2.TocRow(3, 0, 0.20, "", f"Page three entry {i}", ("int", i + 7), 0.168, "")
+        for i in range(4)
+    ]
+    assert v2._indent_levels(shifted) == {}
+
+    # Four stray far-left OCR rows among 29 normal rows must not make every
+    # normal entry look like a level-2 child.
+    outlier = [
+        v2.TocRow(2, 0, 0.2, "", f"OCR shifted {i}", ("int", i + 1), 0.118, "")
+        for i in range(4)
+    ] + [
+        v2.TocRow(2, 0, 0.2, "", f"Normal chapter {i}", ("int", i + 5), 0.154, "")
+        for i in range(29)
+    ]
+    assert v2._indent_levels(outlier) == {}
+
+    # A genuine two-level TOC still yields nested levels.
+    real = [
+        v2.TocRow(2, 0, 0.2, "", "Description", ("int", 3), 0.177, ""),
+        v2.TocRow(2, 0, 0.2, "", "Operation", ("int", 11), 0.176, ""),
+    ] + [
+        v2.TocRow(2, 0, 0.2, "", f"Sub entry {i}", ("int", i + 12), 0.202, "")
+        for i in range(5)
+    ]
+    levels = v2._indent_levels(real)
+    assert levels[0] == levels[1] == 1
+    assert all(levels[i] == 2 for i in range(2, len(real)))
+
+    # A continuation page containing only child/grandchild columns keeps the
+    # levels of the shared ladder instead of restarting at level 1.
+    cont = [
+        v2.TocRow(2, 0, 0.2, "", f"Root {i}", ("int", 2), 0.10, "")
+        for i in range(2)
+    ] + [
+        v2.TocRow(2, 0, 0.2, "", f"Child {i}", ("int", 2), 0.14, "")
+        for i in range(3)
+    ] + [
+        v2.TocRow(3, 0, 0.2, "", f"Cont child {i}", ("int", 3), 0.14, "")
+        for i in range(2)
+    ] + [
+        v2.TocRow(3, 0, 0.2, "", f"Grandchild {i}", ("int", 3), 0.18, "")
+        for i in range(2)
+    ]
+    cont_levels = v2._indent_levels(cont)
+    assert all(cont_levels[i] == 1 for i in range(2))
+    assert all(cont_levels[i] == 2 for i in range(2, 7))
+    assert all(cont_levels[i] == 3 for i in range(7, 9))
+
+    # A shifted continuation page with the same two columns keeps levels 1/2.
+    shifted_cols = (
+        [v2.TocRow(2, 0, 0.2, "", f"Root {i}", ("int", 2), 0.10, "") for i in range(2)]
+        + [v2.TocRow(2, 0, 0.2, "", f"Child {i}", ("int", 2), 0.115, "") for i in range(3)]
+        + [v2.TocRow(3, 0, 0.2, "", f"Root {i}", ("int", 3), 0.15, "") for i in range(2)]
+        + [v2.TocRow(3, 0, 0.2, "", f"Child {i}", ("int", 3), 0.165, "") for i in range(3)]
+    )
+    shifted_levels = v2._indent_levels(shifted_cols)
+    assert all(shifted_levels[i] == 1 for i in (0, 1, 5, 6))
+    assert all(shifted_levels[i] == 2 for i in (2, 3, 4, 7, 8, 9))
+
+    # Two top-level rows among many children remain a valid top level.
+    small_top = (
+        [v2.TocRow(2, 0, 0.2, "", f"Chapter {i}", ("int", i), 0.10, "") for i in range(2)]
+        + [v2.TocRow(2, 0, 0.2, "", f"Child {i}", ("int", i + 3), 0.14, "") for i in range(16)]
+    )
+    small_levels = v2._indent_levels(small_top)
+    assert all(small_levels[i] == 1 for i in range(2))
+    assert all(small_levels[i] == 2 for i in range(2, 18))
+
+    # A single far-left stray row in a four-row group is ignored.
+    assert v2._indent_levels(
+        [
+            v2.TocRow(2, 0, 0.2, "", "Stray", ("int", 1), 0.10, ""),
+            v2.TocRow(2, 0, 0.2, "", "A", ("int", 1), 0.14, ""),
+            v2.TocRow(2, 0, 0.2, "", "B", ("int", 1), 0.14, ""),
+            v2.TocRow(2, 0, 0.2, "", "C", ("int", 1), 0.14, ""),
+        ]
+    ) == {}
+
+    # A far-right singleton outlier does not invent an extra level.
+    right_outlier = [
+        v2.TocRow(2, 0, 0.2, "", f"R{i}", ("int", 1), 0.10, "")
+        for i in range(2)
+    ] + [
+        v2.TocRow(2, 0, 0.2, "", f"C{i}", ("int", 1), 0.14, "")
+        for i in range(3)
+    ] + [v2.TocRow(2, 0, 0.2, "", "Stray right", ("int", 1), 0.20, "")]
+    assert set(v2._indent_levels(right_outlier).values()) <= {1, 2}
+
+
+def test_spread_headings_skip_index_half_and_keep_all_valve_siblings():
+    pages = [
+        record([line("COVER", 150, 100, 100)]),
+        _spread_record(
+            [
+                ("INDEX", 30, 70, 60),
+                ("MAGNET VALVE VOLTAGE", 80, 110, 200),
+                ('"A-1\' TYPE MAGNET VALVES', 650, 70, 220),
+            ]
+        ),
+        _spread_record(
+            [
+                ('"B-1\' TYPE MAGNET VALVES', 40, 70, 200),
+                ('"C-3" TYPE MAGNET VALVES', 650, 70, 200),
+            ]
+        ),
+        _spread_record([('"D-3" TYPE MAGNET VALVES', 40, 70, 200)]),
+    ]
+    features = [{"kind": "cover"}] + [{"kind": "page"} for _ in range(3)]
+    outline = v2.spread_heading_outline(pages, features, v2.page_views(pages))
+    titles = [row[1] for row in outline]
+    assert titles == [
+        "Cover",
+        '"A-1\' Type Magnet Valves',
+        '"B-1\' Type Magnet Valves',
+        '"C-3" Type Magnet Valves',
+        '"D-3" Type Magnet Valves',
+    ]
+    assert all(row[0] == 1 for row in outline)
+
+
+def test_local_destination_repair_keeps_title_exact_page():
+    pages = [
+        record([line("Cover", 100, 100, 80)]),
+        record([line("2.4.2 GTO Thyristor Stack", 80, 120, 220)]),
+        record([line("Filler page", 80, 100, 100)]),
+        record([line("GTO Thyristor Stack", 80, 400, 200)]),
+        record([line("Filler page", 80, 100, 100)]),
+    ]
+    views = v2.page_views(pages)
+    row = v2.TocRow(1, 0, 0.1, "2.4.2", "GTO Thyristor Stack", ("int", 4), 0.1, "")
+    repaired = v2._repair_structured_destinations(
+        [(row, 4)], views, len(pages), set()
+    )
+    assert repaired[0][1] == 4
+
+
+def test_major_headings_keep_first_prologue_and_spread_right_half():
+    pages = [record([line("TITLE", 200, 100, 100)])]
+    for p in range(2, 41):
+        lines = []
+        if p == 2:
+            lines.append(line("PROLOGUE", 250, 90, 120))
+        elif 3 <= p <= 7:
+            # running header on multiple pages
+            lines.append(line("PROLOGUE", 60, 20, 90))
+            lines.append(line(f"Body text for page {p}.", 80, 200, 300))
+        elif p == 10:
+            lines.append(line("PART I", 250, 90, 80))
+            lines.append(line("Body text for page 10.", 80, 200, 300))
+        elif p in (20, 30):
+            lines.append(line("REFERENCES", 250, 90, 120))
+            lines.append(line(f"Body text for page {p}.", 80, 200, 300))
+        elif p == 40:
+            lines.append(line("APPENDIX A", 250, 90, 120))
+            lines.append(line("Body text for page 40.", 80, 200, 300))
+        else:
+            lines.append(line(f"Plain page {p}", 80, 200, 200))
+        pages.append(record(lines))
+    features = [{"kind": "cover"}] + [{"kind": "page"} for _ in pages[1:]]
+    outline = v2.major_heading_outline(pages, features, v2.page_views(pages))
+    assert [1, "PROLOGUE", 2] in outline
+    assert [1, "PART I", 10] in outline
+    assert [1, "REFERENCES", 20] in outline
+    assert [1, "REFERENCES", 30] in outline
+    assert all(row[2] != p for row in outline for p in range(3, 8))
+
+    # A spread whose left half is CONTENTS keeps a major heading in the right half.
+    spread_pages = [
+        record([line("COVER", 150, 100, 100)], size=(1200, 800)),
+        record(
+            [
+                line("CONTENTS", 50, 80, 100),
+                line("PART ONE", 680, 90, 120),
+            ],
+            size=(1200, 800),
+        ),
+        record([line("APPENDIX A", 100, 90, 130)], size=(1200, 800)),
+    ]
+    spread_features = [{"kind": "cover"}, {"kind": "page"}, {"kind": "page"}]
+    spread = v2.major_heading_outline(
+        spread_pages, spread_features, v2.page_views(spread_pages)
+    )
+    assert [1, "PART ONE", 2] in spread
+    assert [1, "APPENDIX A", 3] in spread
+
+
+def test_extract_v2_returns_structured_toc_indented_for_anchored_unnumbered_toc():
+    toc_items = [
+        ("PART ONE", 50, 2),
+        ("Alpha", 70, 2),
+        ("Beta", 70, 2),
+        ("Gamma", 70, 4),
+        ("Delta", 70, 3),
+        ("Epsilon", 70, 4),
+        ("Zeta", 70, 4),
+        ("Eta", 70, 5),
+        ("Theta", 70, 5),
+        ("Iota", 70, 6),
+        ("APPENDIX A", 50, 7),
+    ]
+    toc_lines = [line("TABLE OF CONTENTS", 200, 50, 150)]
+    y = 100
+    for title, x, folio in toc_items:
+        toc_lines.append(line(title, x, y, max(30, len(title) * 7)))
+        toc_lines.append(line(str(folio), 540, y, 8))
+        y += 22
+    pages = [record(toc_lines)]
+    per_page = {
+        2: ["PART ONE", "Alpha", "Beta"],
+        3: ["Delta"],
+        4: ["Gamma", "Epsilon", "Zeta"],
+        5: ["Eta", "Theta"],
+        6: ["Iota"],
+        7: ["APPENDIX A"],
+    }
+    for page in range(2, 8):
+        lines = []
+        for i, title in enumerate(per_page[page]):
+            lines.append(line(title if title in {"PART ONE", "APPENDIX A"} else title.upper(), 60, 70 + i * 30, 220))
+        pages.append(record(lines))
+    features = [
+        {"size": [612, 792], "folio": None, "kind": "cover"}
+    ] + [
+        {"size": [612, 792], "folio": page, "kind": "page"}
+        for page in range(2, 8)
+    ]
+    outline, method, notes = v2.extract_v2(pages, features)
+    assert method == "structured_toc_indented"
+    assert len(outline) == 12
+    assert outline[:4] == [
+        [1, "Cover", 1],
+        [1, "PART ONE", 2],
+        [2, "Alpha", 2],
+        [2, "Beta", 2],
+    ]
+    assert outline[-1] == [1, "APPENDIX A", 7]
+    # Printed order is kept: Gamma's later page precedes Delta's earlier page.
+    titles = [row[1] for row in outline]
+    assert titles.index("Gamma") < titles.index("Delta")
+    assert any("indented printed TOC" in note for note in notes)
+
+
+def test_bare_tables_in_body_does_not_hide_major_heading_or_label_list_page():
+    body_page = record(
+        [
+            line("PART II — TEST DATA REPORT", 200, 50, 220),
+            line("ENERGY", 60, 85, 60),
+            line("tables", 300, 190, 40),
+            line("The body text mentions tables during the discussion.", 60, 240, 320),
+        ]
+    )
+    list_page = record(
+        [
+            line("TABLES", 240, 50, 80),
+            line("Table 1 Scope ..... 5", 60, 100, 180),
+            line("Table 2 Results ..... 9", 60, 120, 180),
+        ]
+    )
+    assert v2.toc_label(v2.page_views([body_page])[0][0]) is None
+    assert v2.toc_label(v2.page_views([list_page])[0][0]) == "list"
+
+    # Even a bare list word in the top margin is not enough without list rows.
+    top_word_page = record(
+        [line("TABLES", 240, 50, 80), line("PART II — TEST DATA REPORT", 200, 100, 220)]
+    )
+    assert v2.toc_label(v2.page_views([top_word_page])[0][0]) is None
+
+    # Numeric data rows with a top TABLES heading are not a list of tables.
+    data_page = record(
+        [
+            line("TABLES", 240, 50, 80),
+            line("Item", 60, 100, 40),
+            line("100", 300, 100, 30),
+            line("200", 520, 100, 30),
+            line("300", 590, 100, 30),
+            line("Other", 60, 120, 50),
+            line("400", 300, 120, 30),
+            line("500", 520, 120, 30),
+            line("600", 590, 120, 30),
+        ]
+    )
+    assert v2.toc_label(v2.page_views([data_page])[0][0]) is None
+    pages = [record([line("COVER", 200, 60, 80)]), body_page, record([
+        line("APPENDIX A", 200, 60, 120),
+        line("Body text for appendix A.", 60, 150, 200),
+    ])]
+    major = v2.major_heading_outline(
+        pages,
+        [{"kind": "cover"}, {"kind": "page"}, {"kind": "page"}],
+        v2.page_views(pages),
+    )
+    assert [1, "PART II — TEST DATA REPORT", 2] in major
+
+
+def test_standalone_heading_checks_later_spread_view():
+    page = _spread_record(
+        [
+            ("Power", 50, 200, 40),
+            ("is", 92, 200, 20),
+            ("discussed", 114, 200, 60),
+            ("in", 176, 200, 20),
+            ("detail", 198, 200, 40),
+            ("Power", 650, 200, 50),
+        ]
+    )
+    views = v2.page_views([page])
+    hit = v2._standalone_heading_hit("Power", views, 1, max_y=0.5)
+    assert hit is not None
+    assert hit[2] == "Power"
+
+
+def test_same_folio_anchor_prefers_standalone_heading_over_prose():
+    pages = [
+        record([line("COVER", 200, 60, 80)]),
+        record(
+            [
+                line("PART II — TEST DATA REPORT", 200, 50, 220),
+                line("ENERGY", 60, 85, 60),
+                line("Body text describing the energy measurements.", 60, 250, 280),
+            ]
+        ),
+        record([line("Filler page with no section heading.", 60, 200, 280)]),
+        record(
+            [
+                line("The", 60, 350, 20),
+                line("energy", 84, 350, 35),
+                line("figures", 124, 350, 40),
+                line("are", 170, 350, 20),
+                line("collected", 195, 350, 55),
+                line("during", 255, 350, 45),
+                line("each", 305, 350, 30),
+                line("run.", 340, 350, 25),
+            ]
+        ),
+        record(
+            [
+                line("APPENDIX A", 200, 50, 120),
+                line("Appendix body.", 60, 150, 120),
+            ]
+        ),
+    ]
+    rows = [
+        v2.TocRow(1, 0, 0.1, "", "TEST DATA REPORT", ("int", 11), 0.08, ""),
+        v2.TocRow(1, 0, 0.1, "", "Energy", ("int", 11), 0.08, ""),
+        v2.TocRow(1, 0, 0.1, "", "APPENDIX A", ("int", 20), 0.08, ""),
+    ]
+    refined = v2._refine_structured_resolution(
+        rows,
+        [(rows[0], 2), (rows[1], 4), (rows[2], 5)],
+        v2.page_views(pages),
+        pages,
+        [{"kind": "cover"}, {"kind": "page"}, {"kind": "page"}, {"kind": "page"}, {"kind": "page"}],
+        set(),
+    )
+    assert [(row.title, page) for row, page in refined] == [
+        ("TEST DATA REPORT", 2),
+        ("Energy", 2),
+        ("APPENDIX A", 5),
+    ]
+
+
+def test_trusted_tree_keeps_printed_parents_repeated_titles_and_unresolved_parent():
+    def row(title, page):
+        return v2.TocRow(1, 0, 0.1, "", title, ("int", page), 0.1, "")
+
+    rows = [
+        row("PART ONE", 2),
+        row("Alpha", 2),
+        row("Late child", 5),
+        row("Beta", 3),
+        row("Duplicate", 4),
+        row("Gamma", 3),
+        row("Dup", 5),
+        row("Dup", 5),
+        row("Missing parent", 6),
+        row("Orphan child", 7),
+    ]
+    hierarchy = {}
+    for i, (level, parent) in enumerate(
+        [
+            (1, None),
+            (2, 0),
+            (3, 1),
+            (2, 0),
+            (2, 0),
+            (2, 0),
+            (3, 3),
+            (3, 5),
+            (2, 0),
+            (3, 8),
+        ]
+    ):
+        hierarchy[id(rows[i])] = {
+            "row_id": i,
+            "level": level,
+            "source": "indent",
+            "parent_id": parent,
+            "parent_title": rows[parent].title if parent is not None else None,
+        }
+    resolved = [(rows[i], rows[i].folio[1]) for i in (0, 1, 2, 3, 4, 5, 6, 7, 9)]
+    ids = []
+    outline = v2.build_outline(
+        resolved,
+        hierarchy=hierarchy,
+        trusted_tree=True,
+        row_ids_out=ids,
+    )
+    assert outline == [
+        [1, "Cover", 1],
+        [1, "PART ONE", 2],
+        [2, "Alpha", 2],
+        [3, "Late child", 5],
+        [2, "Beta", 3],
+        [3, "Dup", 5],
+        [2, "Duplicate", 4],
+        [2, "Gamma", 3],
+        [3, "Dup", 5],
+        [2, "Orphan child", 7],
+    ]
+    assert ids == [None, 0, 1, 2, 3, 6, 4, 5, 7, 9]
+
+
+def test_four_page_repeated_section_title_is_not_treated_as_masthead():
+    pages = [
+        _spread_record([("GENERAL INFORMATION", 60, 70, 220)]),
+        _spread_record([("GENERAL INFORMATION", 60, 70, 220)]),
+        _spread_record([("OTHER TOPIC", 60, 70, 180)]),
+        _spread_record([("ANOTHER TOPIC", 60, 70, 180)]),
+    ]
+    rows = [
+        (p, [(0, merged)]) for p, merged in enumerate(
+            [v2.merged_view_rows(v, y_max=0.3) for pviews in v2.page_views(pages) for v in pviews[:1]], 1
+        )
+    ]
+    banners = v2._spread_banner_keys(rows)
+    assert "generalinformation" not in banners

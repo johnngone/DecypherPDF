@@ -6,6 +6,7 @@ per-page features without an LLM.  The public entry point is ``extract_v2``.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -28,6 +29,7 @@ ROMAN_FOLIO = re.compile(r"^[.\s]*([ivxlcdm]+)[.\s]*$", re.I)
 
 
 def clean_title(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
     text = DOTS.sub(" ", text)
     text = text.replace("\u2019", "'").replace("\u2013", "-").replace("\u2014", "-")
     text = text.replace("•", " ").replace("●", " ").replace("▪", " ")
@@ -178,6 +180,28 @@ TOC_HEADER_WORDS = {
 }
 
 
+def _list_page_row_count(view: View, y_min: float) -> int:
+    """Count list-like rows below a candidate bare list heading."""
+    rows = cluster_rows(
+        [t for t in view.toks if y_min <= t.y <= 0.90], tol=0.006
+    )
+    count = 0
+    for row in rows:
+        text = row_text(row)
+        if len(text) < 4 or not re.search(r"[A-Za-z]{2,}", text):
+            continue
+        has_page = any(t.x0 > 0.80 and parse_page_token(t.text) for t in row)
+        has_leader = bool(re.search(r"(?:[.\u2026]\s*){4,}", text))
+        numeric_tokens = sum(
+            1
+            for t in row
+            if re.fullmatch(r"[.\s]*\d{1,4}[.\s]*", t.text.strip())
+        )
+        if has_leader or (has_page and numeric_tokens <= 2):
+            count += 1
+    return count
+
+
 def toc_label(view: View) -> str | None:
     for tok in view.toks:
         if tok.y > 0.27:
@@ -191,7 +215,13 @@ def toc_label(view: View) -> str | None:
             return "contents-cont"
         if key.startswith(("list of illustrations", "list of figures", "list of tables")):
             return "list"
-        if key in {"figures", "tables", "illustrations"}:
+        # A bare list word in body prose (e.g. "tables") is not a page label.
+        # Require a top-margin heading plus actual list rows.
+        if (
+            key in {"figures", "tables", "illustrations"}
+            and tok.y <= 0.14
+            and _list_page_row_count(view, tok.y + 0.025) >= 2
+        ):
             return "list"
     return None
 
@@ -921,16 +951,317 @@ def display_title(row: TocRow) -> str:
     return f"{row.ident}{sep}{title}"
 
 
+def _median(values, default=0.0):
+    vals = sorted(values)
+    if not vals:
+        return default
+    return vals[len(vals) // 2]
+
+
+def _indent_levels(rows, gap: float = 0.008) -> dict[int, int]:
+    """Map row indexes to printed-TOC indentation depths (1..6).
+
+    Columns are clustered per printed-TOC page/view, then aligned to a shared
+    indentation ladder so a continuation page containing only sub-entries
+    keeps its depth instead of restarting at level 1. Tiny leading clusters
+    (OCR margin glitches) are ignored and implausible singleton right-side
+    outliers do not invent extra levels. Returns ``{}`` when the table is flat
+    or too noisy to trust.
+    """
+    groups: dict[tuple, list[tuple[int, float]]] = defaultdict(list)
+    for i, row in enumerate(rows):
+        if row.ident:
+            # Numbered rows get their depth from the identifier hierarchy.
+            continue
+        if not row.title or not isinstance(row.x_title, (int, float)) or row.x_title <= 0:
+            continue
+        groups[(getattr(row, "source", 0), getattr(row, "view_half", 0))].append(
+            (i, round(float(row.x_title), 4))
+        )
+    prepared = []
+    for key in sorted(groups):
+        pairs = groups[key]
+        if not pairs:
+            continue
+        xs = sorted(x for _i, x in pairs)
+        clusters: list[list[float]] = [[xs[0]]]
+        for x in xs[1:]:
+            if x - clusters[-1][-1] > gap:
+                clusters.append([x])
+            else:
+                clusters[-1].append(x)
+        centers = [sum(c) / len(c) for c in clusters]
+        counts = [len(c) for c in clusters]
+        # Drop a stray far-left OCR outlier, but keep a real small top level
+        # (two leading rows, or one close to the next column).
+        min_leading = max(2, 0.15 * len(pairs))
+        while len(centers) > 1 and counts[0] < min_leading:
+            keep_small = counts[0] == 2 or (
+                counts[0] == 1 and centers[1] - centers[0] <= 0.03
+            )
+            if keep_small:
+                break
+            centers.pop(0)
+            counts.pop(0)
+        # Drop implausible singleton right-side outlier levels.
+        if len(centers) >= 2 and len(pairs) >= 5:
+            keep = [0]
+            for j in range(1, len(centers)):
+                step = centers[j] - centers[j - 1]
+                if j >= 2:
+                    prev_step = centers[j - 1] - centers[j - 2]
+                    limit = max(0.03, 1.4 * max(prev_step, 0.01))
+                else:
+                    limit = 0.04
+                if counts[j] == 1 and step >= limit:
+                    continue
+                keep.append(j)
+            centers = [centers[j] for j in keep]
+            counts = [counts[j] for j in keep]
+        if not centers:
+            continue
+        prepared.append((pairs, centers, counts))
+
+    ladder_rel: list[float] = []
+    ref_base: float | None = None
+    levels: dict[int, int] = {}
+    for pairs, centers, counts in prepared:
+        trusted = (
+            len(pairs) >= 4
+            and 2 <= len(centers) <= 6
+            and counts[0] >= 1
+        )
+        if not ladder_rel:
+            if not trusted:
+                continue
+            ref_base = centers[0]
+            ladder_rel = [c - centers[0] for c in centers][:6]
+            for i, x in pairs:
+                ci = min(range(len(centers)), key=lambda j: abs(centers[j] - x))
+                levels[i] = ci + 1
+            continue
+        # Align this group's column centers to the shared indentation ladder.
+        step = _median(
+            [ladder_rel[j] - ladder_rel[j - 1] for j in range(1, len(ladder_rel))],
+            0.014,
+        )
+        step = max(0.008, step)
+        candidates = []
+        tried = set()
+        for center in centers:
+            for rel in ladder_rel:
+                base = round(center - rel, 4)
+                if base in tried:
+                    continue
+                tried.add(base)
+                mapping = []
+                extensions = []
+                residual = 0.0
+                valid = True
+                max_rel = ladder_rel[-1]
+                for c in centers:
+                    value = c - base
+                    if value < -0.012:
+                        valid = False
+                        break
+                    idx = min(
+                        range(len(ladder_rel)),
+                        key=lambda j: abs(ladder_rel[j] - value),
+                    )
+                    if abs(ladder_rel[idx] - value) <= 0.012:
+                        mapping.append(idx + 1)
+                        residual += abs(ladder_rel[idx] - value)
+                    elif (
+                        value > max_rel + 0.004
+                        and value - max_rel <= max(0.04, 2.5 * step)
+                        and len(ladder_rel) + len(extensions) < 6
+                    ):
+                        mapping.append(len(ladder_rel) + len(extensions) + 1)
+                        extensions.append(value)
+                    else:
+                        valid = False
+                        break
+                if not valid or len(set(mapping)) != len(mapping):
+                    continue
+                shift = abs(base - (ref_base if ref_base is not None else base))
+                score = (round(residual, 4), round(shift, 4), base)
+                candidates.append((score, mapping, extensions, base, shift))
+        if not candidates:
+            continue
+        # If no alignment matches the first page's column grid, the page margin
+        # itself shifted. Prefer an alignment starting at level 1 rather than
+        # pushing the whole page deeper.
+        aligned = [c for c in candidates if c[4] <= 0.01]
+        pool = aligned or candidates
+        if not aligned:
+            starts_one = [c for c in pool if c[1] and c[1][0] == 1]
+            if starts_one:
+                pool = starts_one
+        best = min(pool, key=lambda c: c[0])
+        _score, mapping, extensions, _base, _shift = best
+        for value in extensions:
+            if len(ladder_rel) < 6:
+                ladder_rel.append(value)
+        for i, x in pairs:
+            ci = min(range(len(centers)), key=lambda j: abs(centers[j] - x))
+            levels[i] = mapping[ci]
+    return levels
+
+
+def printed_hierarchy(rows) -> dict[int, dict]:
+    """Return per-row printed hierarchy evidence keyed by ``id(row)``.
+
+    Numbered rows use their identifier depth. Unnumbered rows may use a clear
+    indentation cluster when the printed TOC has reliable distinct left edges.
+    Parent titles follow row order and nearest lower printed level.
+    """
+    indent = _indent_levels(rows)
+    out: dict[int, dict] = {}
+    for i, row in enumerate(rows):
+        level = None
+        source = None
+        if row.ident:
+            level = row.level_hint or 1
+            source = "ident"
+        elif i in indent:
+            level = indent[i]
+            source = "indent"
+        out[id(row)] = {"row_id": i, "level": level, "source": source}
+    stack: list[tuple[int, int, str]] = []
+    for i, row in enumerate(rows):
+        entry = out[id(row)]
+        level = entry.get("level")
+        if not level:
+            continue
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        entry["parent_id"] = stack[-1][1] if stack else None
+        entry["parent_title"] = stack[-1][2] if stack else None
+        entry["parent_level"] = stack[-1][0] if stack else None
+        stack.append((level, i, row.title))
+    return out
+
+
+def _has_trusted_indented_hierarchy(resolved, hierarchy) -> bool:
+    """True when all resolved printed rows have trustworthy indent levels."""
+    if not resolved:
+        return False
+    return all(
+        not row.ident
+        and (hierarchy.get(id(row)) or {}).get("source") == "indent"
+        and (hierarchy.get(id(row)) or {}).get("level")
+        for row, _dest in resolved
+    )
+
+
+def _build_trusted_tree_outline(
+    resolved,
+    hierarchy,
+    *,
+    add_cover: bool = True,
+    row_ids_out: list | None = None,
+) -> list[list]:
+    """Emit resolved printed rows in printed parent-first tree order.
+
+    Row ordinals and parent ordinals come from the printed TOC. Children whose
+    parent was not resolved attach to the nearest resolved printed ancestor.
+    """
+    if not resolved:
+        return []
+    items = []
+    seen = set()
+    for order, (row, dest) in enumerate(resolved):
+        entry = hierarchy.get(id(row)) or {}
+        rid = entry.get("row_id")
+        key = ("r", rid) if rid is not None else ("t", heading_key(row.title), int(dest), order)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(
+            {"order": order, "row": row, "dest": int(dest), "row_id": rid, "entry": entry}
+        )
+    if not items:
+        return []
+    entry_by_rid = {}
+    for entry in hierarchy.values():
+        rid = entry.get("row_id")
+        if rid is not None:
+            entry_by_rid[rid] = entry
+    item_by_rid = {
+        item["row_id"]: idx for idx, item in enumerate(items) if item["row_id"] is not None
+    }
+    parent_of: list[int | None] = [None] * len(items)
+    for idx, item in enumerate(items):
+        pid = item["entry"].get("parent_id")
+        seen_pids = set()
+        while pid is not None and pid not in seen_pids:
+            seen_pids.add(pid)
+            if pid in item_by_rid:
+                parent_of[idx] = item_by_rid[pid]
+                break
+            parent_entry = entry_by_rid.get(pid)
+            pid = parent_entry.get("parent_id") if parent_entry else None
+    children: dict[int, list[int]] = defaultdict(list)
+    roots = []
+    for idx in range(len(items)):
+        parent = parent_of[idx]
+        if parent is None:
+            roots.append(idx)
+        else:
+            children[parent].append(idx)
+    ordered: list[tuple[int, int]] = []
+
+    def visit(idx: int, depth: int) -> None:
+        ordered.append((idx, min(depth, 6)))
+        for child in children.get(idx, []):
+            visit(child, depth + 1)
+
+    for root in roots:
+        visit(root, 1)
+    if len(ordered) < len(items):
+        emitted = {idx for idx, _depth in ordered}
+        for idx in range(len(items)):
+            if idx not in emitted:
+                ordered.append((idx, 1))
+    out: list[list] = []
+    ids: list[int | None] = []
+    if add_cover and ordered and items[ordered[0][0]]["dest"] > 1:
+        out.append([1, "Cover", 1])
+        ids.append(None)
+    for idx, depth in ordered:
+        item = items[idx]
+        title = display_title(item["row"])
+        if not title:
+            continue
+        out.append([max(1, depth), title, item["dest"]])
+        ids.append(item["row_id"])
+    if row_ids_out is not None:
+        row_ids_out.extend(ids)
+    return out
+
+
 def build_outline(
     resolved: list[tuple[TocRow, int]],
     *,
     add_cover: bool = True,
     include_toc_anchors: bool = True,
     toc_pages: list[int] | None = None,
+    hierarchy: dict[int, dict] | None = None,
+    trusted_tree: bool = False,
+    row_ids_out: list | None = None,
 ) -> list[list]:
     """Turn resolved TOC rows into a valid hierarchical outline."""
     if not resolved:
         return []
+    if hierarchy is None:
+        hierarchy = printed_hierarchy([row for row, _dest in resolved])
+    if trusted_tree:
+        return _build_trusted_tree_outline(
+            resolved,
+            hierarchy,
+            add_cover=add_cover,
+            row_ids_out=row_ids_out,
+        )
     # dedupe by canonical ident (keep first) or by title+dest
     items = []
     seen = set()
@@ -962,21 +1293,33 @@ def build_outline(
             else:
                 if "." in ident:
                     depth = min(ident.count(".") + 1, 4)
+        else:
+            entry = hierarchy.get(id(row)) or {}
+            if entry.get("source") == "indent" and entry.get("level"):
+                depth = int(entry["level"])
         depths[i] = depth
     rows = []
-    for i, (order, row, dest, _ident) in enumerate(items):
+    for i, (order, row, dest, ident) in enumerate(items):
         title = display_title(row)
         if not title:
             continue
-        rows.append((dest, order, depths[i], title))
+        entry = hierarchy.get(id(row)) or {}
+        indent_derived = not ident and entry.get("source") == "indent"
+        rows.append((dest, order, depths[i], title, indent_derived))
+    original_order = [row[1] for row in rows]
     rows.sort(key=lambda x: (x[0], x[1]))
+    reordered = [row[1] for row in rows] != original_order
     out = []
     if add_cover and rows and rows[0][0] > 1:
         out.append([1, "Cover", 1])
     if include_toc_anchors and toc_pages:
         pass
     prev = 0
-    for _dest, _order, depth, title in rows:
+    for _dest, _order, depth, title, indent_derived in rows:
+        # Indentation depths come from printed order. If page sorting moved
+        # unnumbered rows, applying those depths would invent a wrong parent.
+        if reordered and indent_derived:
+            depth = 1
         level = max(1, min(depth, prev + 1))
         if not out:
             level = 1
@@ -1755,7 +2098,8 @@ def section_index_outline(records, features, views) -> list | None:
 # ---------------------------------------------------------------------------
 MAJOR_HEAD = re.compile(
     r"^(PART\b|APPENDIX\b|EXECUTIVE SUMMARY\b|ABBREVIATIONS?\b|REFERENCES\b|"
-    r"ACKNOWLEDGEMENTS?\b|PREFACE\b|GLOSSARY\b|APPENDICES\b|INDEX\b)"
+    r"ACKNOWLEDGEMENTS?\b|PREFACE\b|PROLOGUE\b|EPILOGUE\b|FOREWORD\b|"
+    r"AFTERWORD\b|GLOSSARY\b|APPENDICES\b|INDEX\b)"
 )
 
 
@@ -1773,7 +2117,18 @@ def major_heading_outline(records, features, views) -> list | None:
     groups: list[tuple[int, float, float, float, str]] = []
     for p in range(2, n + 1):
         for view in views[p - 1]:
+            if toc_label(view) in {"contents", "contents-cont", "list"}:
+                continue
             rows = merged_view_rows(view, y_max=0.22)
+            footnotes_y = next(
+                (
+                    y
+                    for y, _x0, _x1, txt in rows
+                    if y <= 0.18
+                    and heading_key(txt) in {"footnotes", "notes", "endnotes"}
+                ),
+                None,
+            )
             i = 0
             while i < len(rows):
                 y, x0, x1, txt = rows[i]
@@ -1812,29 +2167,41 @@ def major_heading_outline(records, features, views) -> list | None:
                     combined,
                 )
                 combined = re.sub(r"\s+", " ", combined).strip(" .-–")
-                if MAJOR_HEAD.match(combined):
+                if MAJOR_HEAD.match(combined) and not (
+                    footnotes_y is not None and y > footnotes_y
+                ):
                     groups.append((p, y, min(b[1] for b in block), max(b[2] for b in block), combined))
                 i = j if j > i else i + 1
     if len(groups) < 2:
         return None
-    # ignore running headers repeated on many pages
-    key_pages = Counter(heading_key(g[4]) for g in groups)
-    groups = [g for g in groups if key_pages[heading_key(g[4])] < max(3, n // 20)]
-    if len(groups) < 2:
+    # Ignore running headers repeated on many pages, but keep the first
+    # occurrence of a section label that also appears as a running header
+    # later (for example PROLOGUE). A first hit in the extreme top margin is
+    # treated as a running header only.
+    by_key: dict[str, list[tuple[int, float, float, float, str]]] = defaultdict(list)
+    for group in groups:
+        by_key[heading_key(group[4])].append(group)
+    threshold = max(3, n // 20)
+    filtered = []
+    for items in by_key.values():
+        items.sort(key=lambda g: (g[0], g[1]))
+        if len(items) >= threshold:
+            if items[0][1] < 0.045:
+                continue
+            filtered.append(items[0])
+        else:
+            filtered.extend(items)
+    if len(filtered) < 2:
         return None
-    # dedupe consecutive repeated running headings
-    seen = set()
     outline = []
     if features and features[0].get("kind") == "cover":
         outline.append([1, "Cover", 1])
-    for p, y, _x0, _x1, txt in sorted(groups, key=lambda g: (g[0], g[1])):
+    seen_in_page = set()
+    for p, y, _x0, _x1, txt in sorted(filtered, key=lambda g: (g[0], g[1])):
         key = (p, heading_key(txt))
-        if key in seen or not txt:
+        if key in seen_in_page or not txt:
             continue
-        seen.add(key)
-        # skip duplicate of previous title (e.g. repeated header on next page)
-        if outline and heading_key(outline[-1][1]) == heading_key(txt) and outline[-1][2] == p:
-            continue
+        seen_in_page.add(key)
         outline.append([1, txt, p])
     return outline if len(outline) >= 3 else None
 
@@ -1842,6 +2209,65 @@ def major_heading_outline(records, features, views) -> list | None:
 # ---------------------------------------------------------------------------
 # short parts catalog with spread pages
 # ---------------------------------------------------------------------------
+def _compact_heading_key(text: str) -> str:
+    return heading_key(text).replace(" ", "")
+
+
+def _spread_banner_keys(page_rows) -> set[str]:
+    """Learn repeated top-of-page banners (mastheads/running heads) across pages."""
+    page_sets: dict[str, set[int]] = defaultdict(set)
+    for p, pviews in page_rows:
+        for _vi, rows in pviews:
+            for y, _x0, _x1, txt in rows:
+                if y <= 0.22:
+                    key = _compact_heading_key(txt)
+                    if len(key) >= 6:
+                        page_sets[key].add(p)
+    if not page_sets:
+        return set()
+    threshold = max(2, len(page_rows) // 2 + 1)
+    # A banner must itself recur on more than half the pages; OCR variants of
+    # the same banner can then join that canonical key. Grouping unrelated
+    # keys just because they look similar would swallow real section titles.
+    exact = {key for key, pages in page_sets.items() if len(pages) >= threshold}
+    if not exact:
+        return set()
+    repeated = set(exact)
+    for key in page_sets:
+        if key in repeated:
+            continue
+        for banner in exact:
+            contained = (
+                len(key) >= 8
+                and (key in banner or banner in key)
+                and len(key) >= 0.45 * len(banner)
+            )
+            if contained or SequenceMatcher(None, key, banner).ratio() >= 0.82:
+                repeated.add(key)
+                break
+    return repeated
+
+
+def _is_spread_banner(txt: str, y: float, repeated: set[str]) -> bool:
+    if not repeated or y > 0.22:
+        return False
+    key = _compact_heading_key(txt)
+    if not key or len(key) < 6:
+        return False
+    if key in repeated:
+        return True
+    for banner in repeated:
+        if (
+            len(key) >= 8
+            and (key in banner or banner in key)
+            and len(key) >= 0.45 * len(banner)
+        ):
+            return True
+        if SequenceMatcher(None, key, banner).ratio() >= 0.82:
+            return True
+    return False
+
+
 def spread_heading_outline(records, features, views) -> list | None:
     n = len(records)
     spread_pages = sum(
@@ -1857,11 +2283,26 @@ def spread_heading_outline(records, features, views) -> list | None:
         "wabco", "ref.", "ref", "no.", "no", "pc.no.", "pc.no", "parts", "name", "req'd",
         "req*d", "description", "approx.", "approx,", "approx", "page", "table", "figure",
     }
-    for p in range(2, n + 1):
-        for view in views[p - 1]:
-            rows = merged_view_rows(view, y_max=0.30, tol=0.008)
+    page_rows = [
+        (p, [(vi, merged_view_rows(view, y_max=0.30, tol=0.008)) for vi, view in enumerate(pviews)])
+        for p, pviews in enumerate(views, 1)
+    ]
+    banners = _spread_banner_keys(page_rows)
+    for p, pviews in page_rows:
+        if p < 2:
+            continue
+        for _vi, rows in pviews:
+            # A contents/index half is a listings page, not a section opener.
+            if any(
+                y <= 0.14
+                and heading_key(txt) in {"index", "contents", "table of contents"}
+                for y, _x0, _x1, txt in rows
+            ):
+                continue
             for y, x0, x1, txt in rows:
                 if y < 0.035 or y > 0.24 or len(txt) < 8 or len(txt) > 110:
+                    continue
+                if _is_spread_banner(txt, y, banners):
                     continue
                 if not re.search(r"[A-Za-z]{4}", txt):
                     continue
@@ -2028,7 +2469,7 @@ def uppercase_body_outline(records, features, views) -> list | None:
 # ---------------------------------------------------------------------------
 # v2 orchestration
 # ---------------------------------------------------------------------------
-def extract_v2(records, features):
+def extract_v2(records, features, structured=None):
     """Return (outline, method, notes)."""
     views = page_views(records)
 
@@ -2040,7 +2481,8 @@ def extract_v2(records, features):
     if out:
         return out, "section_index", ["section index + running section/page headers"]
 
-    structured = extract_structured({"records": records, "features": features})
+    if structured is None:
+        structured = extract_structured({"records": records, "features": features})
     struct_outline = structured["outline"] if structured else []
     major = major_heading_outline(records, features, views)
     if struct_outline and len(struct_outline) >= 3:
@@ -2048,6 +2490,16 @@ def extract_v2(records, features):
             1 for row in major if re.match(r"(?i)^(PART|APPENDIX|EXECUTIVE SUMMARY)\b", row[1])
         ) >= 2
         flat_toc = set(levels_of(struct_outline)) <= {"1"}
+        hierarchy = structured.get("hierarchy") or {}
+        unnumbered_indented = _has_trusted_indented_hierarchy(
+            structured["resolved"], hierarchy
+        )
+        if major_strong and 12 <= len(struct_outline) < 40 and unnumbered_indented:
+            tree_outline = structured.get("tree_outline") or struct_outline
+            return tree_outline, "structured_toc_indented", [
+                "indented printed TOC anchored to structural PART/APPENDIX headings",
+                f"{len(structured['rows'])} TOC rows parsed, {len(structured['resolved'])} resolved",
+            ]
         if major_strong and 12 <= len(struct_outline) < 40 and flat_toc:
             return struct_outline, "structured_toc_flat", [
                 "flat printed TOC anchored to structural PART/APPENDIX headings",
@@ -2083,7 +2535,7 @@ def levels_of(outline) -> dict:
 
 
 _HEADING_IDENT = re.compile(
-    r"^\s*\(?(\d{1,2}(?:[.,]\d{1,3})*)\)?(?=[.)\s]|$)(?![.,]\d)[.)]?\s*(.*)$"
+    r"^\s*\(?(\d{1,2}(?:[.,][0-9lI]{1,3})*)\)?(?=[.)\s]|$)(?![.,][0-9])[.)]?\s*(.*)$"
 )
 
 
@@ -2093,84 +2545,124 @@ def _split_heading_ident(text: str):
     Body headings often glue the section number to the title
     (``4.3.10.1.Localisation``) or wrap/place the number beside the title.
     OCR also occasionally renders a dotted separator as a comma
-    (``2.1.5,1.PCMCIA card``).
+    (``2.1.5,1.PCMCIA card``) or a digit as ``l``/``I``
+    (``2.4.l.2 Auxiliary Mode``).
     """
     match = _HEADING_IDENT.match(text)
     if not match:
         return None, text
-    return canonical_ident(match.group(1).replace(",", ".")), match.group(2)
+    raw_ident = match.group(1).replace(",", ".")
+    raw_ident = re.sub(r"[lI]", "1", raw_ident)
+    return canonical_ident(raw_ident), match.group(2)
+
+
+def _runin_heading_prefix(text: str) -> str | None:
+    """Return the heading part of a run-in paragraph line such as
+    ``2.4.3.1 High Voltage Divider Network. The network is divided...``."""
+    match = _HEADING_IDENT.match(text)
+    if not match:
+        return None
+    rest = match.group(2)
+    if not rest:
+        return None
+    split = re.search(r"[.:;]\s+", rest)
+    if not split:
+        return None
+    head = rest[: split.start()].strip()
+    words = head.split()
+    if not (1 <= len(words) <= 12) or len(head) > 85:
+        return None
+    if not re.search(r"[A-Za-z]{2}", head):
+        return None
+    return text[: match.start(2)] + head
 
 
 def _heading_candidates(views, page: int, max_y: float):
-    """Yield candidate heading rows as (y, text, identifier, title_text)."""
+    """Yield candidate heading rows as (y, text, identifier, title_text).
+
+    Candidates are cached per OCR view/page for the common max_y limits so
+    destination repair and refinement do not re-scan the same page repeatedly.
+    """
     for view in views[page - 1]:
-        # Each Tok is one OCR line (already a column line on two-column
-        # scans). Do not cluster by y across columns: that would merge a left
-        # heading with unrelated right-column prose at the same height. Build
-        # single-line candidates plus wrapped same-column windows; a pure
-        # section number on the same row immediately left of the title is
-        # attached as the candidate's identifier (some OCR splits ``2.1.``
-        # and ``Basic use of the software`` into separate boxes).
-        toks = sorted(view.toks, key=lambda t: (t.y, t.x0))
-        line_candidates = []
-        for i, tok in enumerate(toks):
-            txt = tok.text.strip()
-            if not txt:
-                continue
-            own_ident, own_rest = _split_heading_ident(txt)
-            row_ident = None
-            if own_ident is not None and not own_rest.strip(" .,;:()-"):
-                row_ident = own_ident
-            elif own_ident is None:
-                for other in toks:
-                    if other is tok:
-                        continue
-                    if abs(other.y - tok.y) > 0.006:
-                        continue
-                    if not (
-                        other.x1 - 0.015 <= tok.x0 <= other.x1 + 0.16
-                    ):
-                        continue
-                    oid, orest = _split_heading_ident(other.text.strip())
-                    if oid is not None and not orest.strip(" .,;:()-"):
-                        row_ident = oid
+        cache = getattr(view, "_heading_candidates_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(view, "_heading_candidates_cache", cache)
+        key = round(float(max_y), 3)
+        candidates = cache.get(key)
+        if candidates is None:
+            # Each Tok is one OCR line (already a column line on two-column
+            # scans). Do not cluster by y across columns: that would merge a
+            # left heading with unrelated right-column prose at the same
+            # height. Build single-line candidates plus wrapped same-column
+            # windows; a pure section number on the same row immediately left
+            # of the title is attached as the candidate's identifier.
+            toks = sorted(view.toks, key=lambda t: (t.y, t.x0))
+            line_candidates = []
+            for i, tok in enumerate(toks):
+                txt = tok.text.strip()
+                if not txt:
+                    continue
+                own_ident, own_rest = _split_heading_ident(txt)
+                row_ident = None
+                if own_ident is not None and not own_rest.strip(" .,;:()-"):
+                    row_ident = own_ident
+                elif own_ident is None:
+                    for other in toks:
+                        if other is tok:
+                            continue
+                        if abs(other.y - tok.y) > 0.006:
+                            continue
+                        if not (
+                            other.x1 - 0.015 <= tok.x0 <= other.x1 + 0.16
+                        ):
+                            continue
+                        oid, orest = _split_heading_ident(other.text.strip())
+                        if oid is not None and not orest.strip(" .,;:()-"):
+                            row_ident = oid
+                            break
+                if row_ident is None:
+                    best_prev = None
+                    for other in toks:
+                        if other is tok:
+                            continue
+                        dy = tok.y - other.y
+                        if not (0.004 < dy <= 0.06):
+                            continue
+                        if abs(other.x0 - tok.x0) > 0.09:
+                            continue
+                        oid, orest = _split_heading_ident(other.text.strip())
+                        if oid is None or orest.strip(" .,;:()-"):
+                            continue
+                        if best_prev is None or dy < best_prev[0]:
+                            best_prev = (dy, oid)
+                    if best_prev is not None:
+                        row_ident = best_prev[1]
+                line_candidates.append((tok.y, txt, row_ident))
+                prefix = _runin_heading_prefix(txt)
+                if prefix:
+                    line_candidates.append((tok.y, prefix, row_ident))
+                parts = [txt]
+                prev = tok
+                for j in range(i + 1, min(i + 3, len(toks))):
+                    nxt = toks[j]
+                    gap = nxt.y - prev.y
+                    if gap < 0.004 or gap > 0.035 or abs(nxt.x0 - prev.x0) > 0.09:
                         break
-            if row_ident is None:
-                best_prev = None
-                for other in toks:
-                    if other is tok:
-                        continue
-                    dy = tok.y - other.y
-                    if not (0.004 < dy <= 0.06):
-                        continue
-                    if abs(other.x0 - tok.x0) > 0.09:
-                        continue
-                    oid, orest = _split_heading_ident(other.text.strip())
-                    if oid is None or orest.strip(" .,;:()-"):
-                        continue
-                    if best_prev is None or dy < best_prev[0]:
-                        best_prev = (dy, oid)
-                if best_prev is not None:
-                    row_ident = best_prev[1]
-            line_candidates.append((tok.y, txt, row_ident))
-            parts = [txt]
-            prev = tok
-            for j in range(i + 1, min(i + 3, len(toks))):
-                nxt = toks[j]
-                gap = nxt.y - prev.y
-                if gap < 0.004 or gap > 0.035 or abs(nxt.x0 - prev.x0) > 0.09:
-                    break
-                parts.append(nxt.text.strip())
-                line_candidates.append((tok.y, " ".join(parts), row_ident))
-                prev = nxt
-        for y, txt, hint_ident in line_candidates:
-            if not (0.025 <= y <= max_y):
-                continue
-            found_ident, remainder = _split_heading_ident(txt)
-            if found_ident is None and hint_ident is not None:
-                found_ident = hint_ident
-                remainder = txt
-            yield y, txt, found_ident, remainder
+                    parts.append(nxt.text.strip())
+                    line_candidates.append((tok.y, " ".join(parts), row_ident))
+                    prev = nxt
+            candidates = []
+            for y, txt, hint_ident in line_candidates:
+                if not (0.025 <= y <= max_y):
+                    continue
+                found_ident, remainder = _split_heading_ident(txt)
+                if found_ident is None and hint_ident is not None:
+                    found_ident = hint_ident
+                    remainder = txt
+                candidates.append((y, txt, found_ident, remainder))
+            cache[key] = candidates
+        yield from candidates
 
 
 def _heading_text_score(title_key, title_tokens, key_text, y, bonus=0.0):
@@ -2254,6 +2746,58 @@ def _heading_match_on_page(
     return best
 
 
+def _standalone_heading_hit(
+    title: str, views, page: int, *, max_y: float = 0.36
+):
+    """Return a heading match only when it is a standalone display row.
+
+    Guards against matching a title word inside running prose on the same page
+    (common with word-level OCR).
+    """
+    hit = _heading_match_on_page(title, views, page, max_y=max_y)
+    if hit is None:
+        return None
+    _score, y, _txt = hit
+    _title_key, title_tokens = _title_match_terms(title)
+    if not title_tokens:
+        return None
+    for view in views[page - 1]:
+        row = [t for t in view.toks if abs(t.y - y) <= 0.008]
+        if not row:
+            continue
+        match_toks = []
+        for t in row:
+            tkey = heading_key(t.text)
+            tks = set(tkey.split())
+            compact = tkey.replace(" ", "")
+            if any(
+                tok in tks or (len(tok) >= 4 and tok in compact)
+                for tok in title_tokens
+            ):
+                match_toks.append(t)
+        if not match_toks:
+            continue
+        anchor_x = min(t.x0 for t in match_toks)
+        band = [
+            t
+            for t in row
+            if anchor_x - 0.03 <= t.x0 <= anchor_x + 0.40
+        ]
+        words = []
+        for t in band:
+            words.extend(t.text.split())
+        if not words:
+            continue
+        joined_key = heading_key(" ".join(words))
+        matched = sum(1 for tok in title_tokens if tok in joined_key)
+        if matched < max(1, int(0.75 * len(title_tokens))):
+            continue
+        if len(words) > len(title_tokens) + 3:
+            continue
+        return hit
+    return None
+
+
 def _heading_conflict_on_page(
     title: str, views, page: int, ident: str | None, *, max_y: float = 0.92
 ) -> bool:
@@ -2281,10 +2825,89 @@ def _heading_conflict_on_page(
     return False
 
 
+def _repair_structured_destinations(
+    resolved, views, pages: int, toc_pages, *, radius: int = 3
+):
+    """Prefer a nearby actual numbered heading over a merely plausible page.
+
+    Printed TOCs occasionally point one page off (or OCR assigns the wrong
+    folio). When the mapped page has body prose mentioning the title but no
+    heading with the same section identifier, look for the identifier-bearing
+    heading a few pages around it. Works even without PART/APPENDIX anchors.
+    """
+    out = []
+    for row, dest in resolved:
+        if (
+            row.ident
+            and dest is not None
+            and 1 <= dest <= pages
+        ):
+            confirmed = _heading_match_on_page(
+                row.title,
+                views,
+                dest,
+                ident=row.ident,
+                max_y=0.92,
+                require_ident=True,
+            )
+            if confirmed is None:
+                # If the mapped page already carries a title-exact heading
+                # (even with the section number missing in OCR), do not move it
+                # just because another page has a numbered heading or listing.
+                title_hit = _heading_match_on_page(
+                    row.title, views, dest, ident=None, max_y=0.92
+                )
+                conflict = _heading_conflict_on_page(
+                    row.title, views, dest, row.ident, max_y=0.92
+                )
+                if title_hit is not None and not conflict:
+                    _ident, rest = _split_heading_ident(title_hit[2])
+                    if (
+                        heading_key(rest) == heading_key(row.title)
+                        or SequenceMatcher(
+                            None, heading_key(rest), heading_key(row.title)
+                        ).ratio()
+                        >= 0.96
+                    ):
+                        out.append((row, dest))
+                        continue
+                best = None
+                lo = max(1, dest - radius)
+                hi = min(pages, dest + radius)
+                for p in range(lo, hi + 1):
+                    if p == dest or p in toc_pages:
+                        continue
+                    if any(
+                        toc_label(view) in {"contents", "contents-cont", "list"}
+                        for view in views[p - 1]
+                    ):
+                        continue
+                    hit = _heading_match_on_page(
+                        row.title,
+                        views,
+                        p,
+                        ident=row.ident,
+                        max_y=0.92,
+                        require_ident=True,
+                    )
+                    if hit is None:
+                        continue
+                    key = (abs(p - dest), -hit[0], p)
+                    if best is None or key < best[0]:
+                        best = (key, p)
+                if best is not None:
+                    dest = best[1]
+        out.append((row, dest))
+    return out
+
+
 def _refine_structured_resolution(rows, resolved, views, records, features, toc_pages):
     """Anchor a structured TOC against verified PART/EXECUTIVE/APPENDIX
     headings, then resolve children only inside their structural range and
     only to heading-like occurrences."""
+    resolved = _repair_structured_destinations(
+        resolved, views, len(records), toc_pages
+    )
     major = [
         row for row in (major_heading_outline(records, features, views) or [])
         if 1 <= row[2] <= len(records) and row[2] not in toc_pages
@@ -2332,6 +2955,11 @@ def _refine_structured_resolution(rows, resolved, views, records, features, toc_
     if len(anchor_for_row) < 2:
         return resolved
     anchor_indexes = sorted(anchor_for_row)
+    anchor_pages_by_folio: dict[tuple, list[int]] = defaultdict(list)
+    for a in anchor_indexes:
+        folio = getattr(rows[a], "folio", None)
+        if folio:
+            anchor_pages_by_folio[folio].append(anchor_for_row[a])
     dest_by_row = {id(row): dest for row, dest in resolved}
     out = []
     for i, row in enumerate(rows):
@@ -2379,6 +3007,32 @@ def _refine_structured_resolution(rows, resolved, views, records, features, toc_
                     )
                     if existing_hit is not None:
                         best_score = existing_hit[0]
+            # A row sharing a printed folio with an anchored heading normally
+            # starts on the same physical page. Prefer that page's standalone
+            # heading over a prose occurrence elsewhere in the range.
+            anchor_best = None
+            if not row.ident and row.folio:
+                for anchor_page in anchor_pages_by_folio.get(row.folio, []):
+                    if anchor_page in toc_pages or not (lo <= anchor_page <= hi):
+                        continue
+                    anchor_hit = _standalone_heading_hit(
+                        row.title, views, anchor_page, max_y=0.36
+                    )
+                    if anchor_hit is not None and (
+                        anchor_best is None or anchor_hit[0] > anchor_best[0]
+                    ):
+                        anchor_best = (anchor_hit[0], anchor_page)
+            if anchor_best is not None:
+                existing_standalone = None
+                if dest is not None and dest != anchor_best[1]:
+                    existing_standalone = _standalone_heading_hit(
+                        row.title, views, dest, max_y=0.92
+                    )
+                if existing_standalone is None or (
+                    anchor_best[0] > (best_score or 0.0) + 0.02
+                ):
+                    dest = anchor_best[1]
+                    best_score = anchor_best[0]
             if best_score is not None:
                 out.append((row, dest))
                 continue
@@ -2449,12 +3103,27 @@ def extract_structured(doc: dict):
         return None
     toc_set = {p for p, _ in toc_pages}
     index = PageIndex(doc["records"], doc["features"], views, toc_set)
+    hierarchy = printed_hierarchy(rows)
     resolved = resolve_rows(rows, index, toc_set)
     resolved = _refine_structured_resolution(
         rows, resolved, views, doc["records"], doc["features"], toc_set
     )
-    outline = build_outline(resolved, toc_pages=sorted(toc_set))
+    outline = build_outline(
+        resolved, toc_pages=sorted(toc_set), hierarchy=hierarchy
+    )
+    tree_outline = None
+    tree_row_ids = None
+    if _has_trusted_indented_hierarchy(resolved, hierarchy):
+        tree_row_ids = []
+        tree_outline = build_outline(
+            resolved,
+            toc_pages=sorted(toc_set),
+            hierarchy=hierarchy,
+            trusted_tree=True,
+            row_ids_out=tree_row_ids,
+        )
     return {
         "views": views, "toc_pages": toc_pages, "rows": rows, "index": index,
-        "resolved": resolved, "outline": outline,
+        "hierarchy": hierarchy, "resolved": resolved, "outline": outline,
+        "tree_outline": tree_outline, "tree_row_ids": tree_row_ids,
     }

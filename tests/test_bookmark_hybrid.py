@@ -461,5 +461,313 @@ def test_hybrid_budget_uses_wall_clock_remaining_for_calls(monkeypatch):
         doc.close()
 
 
+def test_page_sorted_fallback_does_not_reapply_printed_indentation(monkeypatch):
+    from folderocr import bookmark_deterministic as det
+
+    specs = [
+        [{"text": "MANUAL", "y0": 0.12, "size": 20.0, "bold": True}],
+        [
+            {"text": "TABLE OF CONTENTS", "y0": 0.06, "size": 16.0, "bold": True, "x0": 0.3},
+            {"text": "PART ONE", "y0": 0.18, "x0": 0.08},
+            {"text": "2", "y0": 0.18, "x0": 0.88, "x1": 0.93},
+            {"text": "ALPHA", "y0": 0.22, "x0": 0.12},
+            {"text": "2", "y0": 0.22, "x0": 0.88, "x1": 0.93},
+            {"text": "BETA", "y0": 0.26, "x0": 0.12},
+            {"text": "3", "y0": 0.26, "x0": 0.88, "x1": 0.93},
+            {"text": "ONE", "y0": 0.30, "x0": 0.16},
+            {"text": "2", "y0": 0.30, "x0": 0.88, "x1": 0.93},
+            {"text": "PART TWO", "y0": 0.34, "x0": 0.08},
+            {"text": "4", "y0": 0.34, "x0": 0.88, "x1": 0.93},
+        ],
+        [
+            {"text": "PART ONE", "y0": 0.10, "size": 18.0, "bold": True, "x0": 0.1},
+            {"text": "ALPHA", "y0": 0.16, "size": 14.0, "bold": True, "x0": 0.1},
+            {"text": "ONE", "y0": 0.22, "size": 12.0, "bold": True, "x0": 0.1},
+            {"text": "This body text describes the procedure in detail.", "y0": 0.30},
+        ],
+        [
+            {"text": "BETA", "y0": 0.10, "size": 14.0, "bold": True, "x0": 0.1},
+            {"text": "More body text for the beta section is here.", "y0": 0.20},
+        ],
+        [
+            {"text": "PART TWO", "y0": 0.10, "size": 18.0, "bold": True, "x0": 0.1},
+            {"text": "Second part body text.", "y0": 0.20},
+        ],
+    ]
+    doc, records, features, lines = _scenario(specs)
+    features[1]["folio"] = None
+    features[2]["folio"] = 2
+    features[3]["folio"] = 3
+    features[4]["folio"] = 4
+    try:
+        seed, method, _notes = det.extract_v2(records, features)
+        assert method == "structured_toc"
+        assert seed == [
+            [1, "Cover", 1],
+            [1, "PART ONE", 3],
+            [1, "ALPHA", 3],
+            [1, "ONE", 3],
+            [1, "BETA", 4],
+            [1, "PART TWO", 5],
+        ]
+
+        class FlatteningProvider:
+            last = None
+
+            def __init__(self, saved, db, job, timeout=180.0, max_retries=1):
+                self.stats = _stats_stub()
+                self.calls = []
+                FlatteningProvider.last = self
+
+            def chat(self, messages, tag="", images=None, fmt=None, timeout=None, num_predict=None, num_ctx=None):
+                self.calls.append({"tag": tag})
+                if tag.startswith("scout"):
+                    return _result(
+                        self,
+                        {
+                            "toc_or_index": [2],
+                            "section_start": [],
+                            "figure_or_blank": [],
+                            "notes": "",
+                        },
+                    )
+                if tag.startswith("toc-"):
+                    return _result(
+                        self,
+                        {
+                            "list_kind": "contents",
+                            "rows": [
+                                {"level": 1, "title": "PART ONE", "printed_page": "2"},
+                                {"level": 1, "title": "ALPHA", "printed_page": "2"},
+                                {"level": 1, "title": "BETA", "printed_page": "3"},
+                                {"level": 1, "title": "ONE", "printed_page": "2"},
+                                {"level": 1, "title": "PART TWO", "printed_page": "4"},
+                            ],
+                            "notes": "",
+                        },
+                    )
+                if tag.startswith("patch-review"):
+                    # Model tries to flatten every row back to level 1.
+                    return _result(
+                        self,
+                        {
+                            "patches": [
+                                {"op": "reparent", "id": i, "level": 1}
+                                for i in range(1, len(seed))
+                            ]
+                        },
+                    )
+                return _result(self, {"decisions": [], "patches": []})
+
+        monkeypatch.setattr(hybrid, "ProviderClient", FlatteningProvider)
+        out = hybrid.run_hybrid(
+            records,
+            features,
+            seed,
+            {"config": {}},
+            None,
+            {"id": "hierarchy-lock"},
+            doc,
+            lines=lines,
+            title="Manual",
+            seed_method="structured_toc_indented",
+            max_calls=16,
+            max_seconds=60.0,
+            body_extract=False,
+            review=True,
+        )
+        assert out["ok"] is True
+        assert out["outline"] == seed
+        assert out["diagnostics"]["patch"]["rejected_ops"] >= 3
+        assert FlatteningProvider.last is not None
+        assert any(c["tag"].startswith("patch-review") for c in FlatteningProvider.last.calls)
+    finally:
+        doc.close()
+
+
+def test_printed_lookup_ignores_page_mismatch_and_ambiguous_same_page_rows():
+    agent = SimpleNamespace(
+        prep={
+            "structured": {
+                "rows": [
+                    {
+                        "title": "Introduction",
+                        "level": 1,
+                        "level_source": "indent",
+                        "parent_title": None,
+                        "resolved_page": 4,
+                        "row_id": 0,
+                        "parent_id": None,
+                    },
+                    {
+                        "title": "Introduction",
+                        "level": 2,
+                        "level_source": "indent",
+                        "parent_title": "Other",
+                        "resolved_page": 4,
+                        "row_id": 1,
+                        "parent_id": 0,
+                    },
+                    {
+                        "title": "Overview",
+                        "level": 1,
+                        "level_source": "indent",
+                        "parent_title": None,
+                        "resolved_page": 3,
+                        "row_id": 2,
+                        "parent_id": None,
+                    },
+                ]
+            }
+        }
+    )
+    by_key, by_title = hybrid.HybridAgent._printed_hierarchy_maps(agent)
+    token = V.norm_title("Introduction")
+    assert (token, 4) in by_key and by_key[(token, 4)] is None
+    assert token not in by_title
+    agent.printed_by_key = by_key
+    agent.printed_by_title = by_title
+    overview = hybrid.HybridAgent._printed_entry(agent, "Overview", 3)
+    assert overview is not None
+    assert overview["row_id"] == 2 and overview["parent_id"] is None
+    assert hybrid.HybridAgent._printed_entry(agent, "Overview", 6) is None
+    assert hybrid.HybridAgent._printed_entry(agent, "Introduction", 4) is None
+
+
+def test_trusted_printed_tree_survives_hybrid_with_backward_page_step(monkeypatch):
+    from folderocr import bookmark_deterministic as det
+
+    toc_items = [
+        ("PART ONE", 0.08, 2),
+        ("Alpha", 0.12, 2),
+        ("Beta", 0.12, 2),
+        ("Gamma", 0.12, 4),
+        ("Delta", 0.12, 3),
+        ("Epsilon", 0.12, 4),
+        ("Zeta", 0.12, 4),
+        ("Eta", 0.12, 5),
+        ("Theta", 0.12, 5),
+        ("Iota", 0.12, 6),
+        ("APPENDIX A", 0.08, 7),
+    ]
+    toc_specs = [{"text": "TABLE OF CONTENTS", "y0": 0.06, "x0": 0.3, "x1": 0.7}]
+    y = 0.18
+    for title, x, folio in toc_items:
+        toc_specs.append({"text": title, "y0": y, "x0": x, "x1": x + 0.4})
+        toc_specs.append({"text": str(folio), "y0": y, "x0": 0.88, "x1": 0.93})
+        y += 0.045
+    per_page = {
+        3: ["PART ONE", "Alpha", "Beta"],
+        4: ["Delta"],
+        5: ["Gamma", "Epsilon", "Zeta"],
+        6: ["Eta", "Theta"],
+        7: ["Iota"],
+        8: ["APPENDIX A"],
+    }
+    specs = [[{"text": "MANUAL", "y0": 0.12, "size": 20.0, "bold": True}], toc_specs]
+    for page in range(3, 9):
+        page_specs = []
+        for i, title in enumerate(per_page[page]):
+            page_specs.append(
+                {
+                    "text": title if title in {"PART ONE", "APPENDIX A"} else title.upper(),
+                    "y0": 0.10 + i * 0.06,
+                    "x0": 0.1,
+                    "x1": 0.6,
+                }
+            )
+        page_specs.append({"text": "Body text for this section.", "y0": 0.40})
+        specs.append(page_specs)
+    doc, records, features, lines = _scenario(specs)
+    features[1]["folio"] = None
+    for i, folio in enumerate(range(2, 8), start=2):
+        features[i]["folio"] = folio
+    try:
+        seed, method, _notes = det.extract_v2(records, features)
+        assert method == "structured_toc_indented"
+        titles = [row[1] for row in seed]
+        assert titles.index("Gamma") < titles.index("Delta")
+
+        class EmptyProvider:
+            def __init__(self, saved, db, job, timeout=180.0, max_retries=1):
+                self.stats = _stats_stub()
+
+            def chat(self, messages, tag="", images=None, fmt=None, timeout=None, num_predict=None, num_ctx=None):
+                if tag.startswith("scout"):
+                    return _result(self, {"toc_or_index": [], "section_start": [], "figure_or_blank": [], "notes": ""})
+                if tag.startswith("toc-"):
+                    return _result(self, {"list_kind": "contents", "rows": [], "notes": ""})
+                return _result(self, {"decisions": [], "patches": []})
+
+        monkeypatch.setattr(hybrid, "ProviderClient", EmptyProvider)
+        out = hybrid.run_hybrid(
+            records,
+            features,
+            seed,
+            {"config": {}},
+            None,
+            {"id": "trusted-tree"},
+            doc,
+            lines=lines,
+            title="Manual",
+            seed_method=method,
+            max_calls=20,
+            max_seconds=60.0,
+            body_extract=False,
+            review=False,
+        )
+        assert out["ok"] is True
+        assert out["outline"] == seed
+        assert out["verify"]["sorted_by_page"] is False
+        out_titles = [row[1] for row in out["outline"]]
+        assert out_titles.index("Gamma") < out_titles.index("Delta")
+    finally:
+        doc.close()
+
+
+def test_emit_printed_tree_keeps_child_when_same_depth_addition_inserted():
+    nodes = {
+        0: {"row_id": 0, "parent_id": None},
+        1: {"row_id": 1, "parent_id": 0},
+        2: {"row_id": 2, "parent_id": 1},
+        3: {"row_id": 3, "parent_id": 0},
+    }
+    outline = [
+        [1, "PART", 2],
+        [2, "Parent", 2],
+        [2, "Inserted", 2],
+        [3, "Child", 5],
+        [2, "Power", 3],
+    ]
+    meta = [
+        {"printed_id": 0, "printed_parent_id": None},
+        {"printed_id": 1, "printed_parent_id": 0},
+        {"printed_id": None, "printed_parent_id": None},
+        {"printed_id": 2, "printed_parent_id": 1},
+        {"printed_id": 3, "printed_parent_id": 0},
+    ]
+    assert hybrid._emit_printed_tree(outline, meta, nodes) == [
+        [1, "PART", 2],
+        [2, "Parent", 2],
+        [3, "Child", 5],
+        [2, "Inserted", 2],
+        [2, "Power", 3],
+    ]
+
+
+def test_verify_outline_allows_printed_backward_page_steps():
+    outline = [
+        [1, "PART", 2],
+        [2, "Child", 5],
+        [2, "Sibling", 3],
+    ]
+    strict = hybrid.verify_outline(outline, 10)
+    assert strict["ok"] is False
+    assert strict["sorted_by_page"] is False
+    allowed = hybrid.verify_outline(outline, 10, allow_page_steps=True)
+    assert allowed["ok"] is True
+    assert allowed["sorted_by_page"] is False
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__]))

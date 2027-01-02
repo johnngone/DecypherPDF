@@ -2,6 +2,7 @@
 
 import math
 import re
+import unicodedata
 from collections import Counter
 from difflib import SequenceMatcher
 from itertools import groupby
@@ -445,6 +446,7 @@ def reading_records(records, features):
 
 
 def heading_key(text):
+    text = unicodedata.normalize("NFKC", str(text or ""))
     return " ".join(re.findall(r"[^\W_]+", text.casefold()))
 
 

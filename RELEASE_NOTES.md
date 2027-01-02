@@ -1,3 +1,11 @@
+# DecypherPDF 0.7.7
+
+- Build printed bookmark hierarchy from reliable TOC indentation, carry stable row and parent ordinals through hybrid extraction, and emit trusted rows in printed order so child bookmarks cannot change parents after page sorting.
+- Preserve trusted printed rows across hybrid additions and moves, allow legitimate backward page steps during validation, and reject model deletion or reparenting of printed rows.
+- Prefer verified standalone headings over prose or chart-label matches, using same-folio anchor evidence; repair local numbered off-by-one destinations and recognize run-in headings and OCR-variant section identifiers.
+- Tighten list-page detection, spread masthead suppression, Unicode title normalization, index-region handling, and structural heading coverage including prologue, epilogue, foreword, and afterword.
+- Add regression coverage for trusted printed trees, destination repair, repeated titles, unresolved parents, spread headings, hybrid locking, and cascade routing.
+
 # DecypherPDF 0.7.6
 
 - Resolve numbered printed contents against the matching section identifier, so repeated labels such as Localisation and Purpose link to their own numbered heading pages; keep OCR-separated heading identifiers and digit-leading titles such as 5G and 3D intact.
