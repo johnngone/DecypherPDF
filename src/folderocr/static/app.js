@@ -197,6 +197,18 @@ async function statusInfo() {
     : config.paused
       ? "Queue is paused. Backend checks passed."
       : "Ready: backend checks passed (storage, OCR models and database).";
+  const gpu = $("gpu"),
+    gpuState = sys.health.gpu?.state;
+  gpu.hidden = gpuState !== "ready";
+  if (gpuState === "ready") {
+    const devices = (sys.metrics?.gpu?.devices || []).map((d) => d.name);
+    gpu.textContent = "GPU";
+    gpu.title = devices.length
+      ? "GPU available: " + devices.join(", ")
+      : "GPU available for OCR";
+  } else if (gpuState === "checking") {
+    setTimeout(statusInfo, 2000);
+  }
   if (home)
     $("pause").textContent = config.paused ? "Resume queue" : "Pause queue";
 }

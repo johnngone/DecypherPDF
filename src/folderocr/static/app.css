@@ -274,13 +274,26 @@ header {
 .dark:hover {
   background: #ffffff18;
 }
-.version {
+.version,
+.gpu {
   color: #f3e4f1;
   border: 1px solid #ffffff32;
   border-radius: 999px;
   padding: 2px 8px;
   font-size: 12px;
   line-height: 1.4;
+}
+.gpu {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.gpu:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #5ccf7a;
 }
 .online {
   color: #f3e4f1;
