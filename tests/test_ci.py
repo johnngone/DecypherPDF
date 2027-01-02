@@ -1,6 +1,10 @@
+from pathlib import Path
+import tomllib
+
 import pytest
 
 from tools.ci_plan import plan
+from tools.release_notes import extract
 
 
 @pytest.mark.parametrize(
@@ -107,3 +111,33 @@ def test_parallel_gate_queries_current_attempt(monkeypatch):
 
     monkeypatch.setattr(gate.subprocess, "check_output", response)
     gate.main()
+
+
+NOTES = (
+    "# DecypherPDF 1.2.3\n\n- Newest change.\n\n"
+    "# DecypherPDF 1.2.2\n\n- Previous change.\n\n"
+    "# DecypherPDF 1.0.0\n\nInitial release.\n"
+)
+
+
+def test_release_publishes_only_that_versions_notes():
+    assert extract(NOTES, "v1.2.2") == "# DecypherPDF 1.2.2\n\n- Previous change.\n"
+
+
+def test_release_notes_of_oldest_version_include_final_section():
+    assert extract(NOTES, "v1.0.0") == "# DecypherPDF 1.0.0\n\nInitial release.\n"
+
+
+def test_release_fails_without_notes_for_the_tag():
+    with pytest.raises(ValueError, match="v1.2.4"):
+        extract(NOTES, "v1.2.4")
+
+
+def test_release_notes_cover_the_package_version():
+    root = Path(__file__).resolve().parent.parent
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    version = project["project"]["version"]
+    notes = (root / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+    section = extract(notes, "v" + version)
+    assert section.startswith(f"# DecypherPDF {version}\n")
+    assert "# DecypherPDF " not in section.removeprefix(f"# DecypherPDF {version}\n")

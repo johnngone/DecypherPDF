@@ -144,7 +144,8 @@ jobs:
           cd release
           sha256sum compose.yaml decypherpdf.xml image-digest.txt > SHA256SUMS
           cd ..
-          gh release create "$TAG" release/* --title "$TAG" --generate-notes --notes-file RELEASE_NOTES.md
+          python tools/release_notes.py "$TAG" RELEASE_NOTES.md release-notes.md
+          gh release create "$TAG" release/* --title "$TAG" --generate-notes --notes-file release-notes.md
       - name: Update build cache
         if: inputs.publish
         continue-on-error: true
