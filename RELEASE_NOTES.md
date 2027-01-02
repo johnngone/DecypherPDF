@@ -1,3 +1,11 @@
+# DecypherPDF 0.7.9
+
+- Add a Bookmarks Yes/No processing setting to both New scan and Settings, display the current version in the toolbar, and show the app health state with green, grey, or red status dots.
+- Default new scans to Preserve color, grey out Color and verified layout with Lossless, add hover tooltips across Settings, and clarify that defaults apply to automatic folder jobs and web uploads.
+- Allow trashing cancelled, failed, and superseded items, add per-item Trash deletion and Empty Trash, and keep all files permanently on disk when Trash entries are removed.
+- Add Trash retention with a 30-day default, including automatic list cleanup without deleting files.
+- Add regression tests for bookmark toggling, version reporting, Trash actions, and retention cleanup.
+
 # DecypherPDF 0.7.8
 
 - Preserve repeated printed TOC titles when each occurrence is backed by its own printed contents row, a distinct printed folio, and a verified destination heading.

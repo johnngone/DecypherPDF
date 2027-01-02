@@ -8,7 +8,7 @@ This is a separate application built from the RapidOCR PDF Pipeline processing e
 
 ## Start with Docker Compose
 
-The [v0.7.8 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.7.8) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.7.8`.
+The [v0.7.9 release](https://github.com/johnngone/DecypherPDF/releases/tag/v0.7.9) includes `compose.yaml` and the `decypherpdf.xml` Unraid template. Both use `ghcr.io/johnngone/decypherpdf:0.7.9`.
 
 Use a trusted network. The service opens on port 18081. Set a password in **Settings → System** before giving other people access. Anyone with access can manage the files and use any configured provider account.
 
@@ -39,13 +39,14 @@ The container includes CPU and NVIDIA runtimes. CPU works without a GPU. For NVI
 2. Open **Docker → Add Container**, select **decypherpdf**, and set a free host port for container port `8080`.
 3. Set all four folder mappings shown above and click **Apply**.
 
-To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.7.8`. Keep the existing port and folder mappings.
+To upgrade an existing Unraid install, edit its container and set **Repository** to `ghcr.io/johnngone/decypherpdf:0.7.9`. Keep the existing port and folder mappings.
 
 ## Scan and review
 
 - Drop a PDF, JPEG, PNG or TIFF. With multiple files, choose separate jobs or a single binder. Check the natural filename order, preview the first pages and rearrange them before combining.
 - **Smart lossy** runs OCR before image compression. It tries 300 dpi for confidently identified text pages and keeps the source sampling resolution for illustrations, covers, fine print and uncertain pages. A 600 dpi drawing stays at its original resolution. Low-resolution scans cannot regain missing detail. The encoder compares size and dark detail before accepting a candidate. Shared or masked images can stay unchanged.
-- **Automatic color** protects color covers and detected color content. **Preserve color** keeps RGB scan streams. **Monochrome** requests grayscale or bilevel encoding where supported. **Lossless** keeps source image pixels. The optional size target gives a checklist warning if exceeded. It does not force aggressive compression.
+- **Automatic color** protects color covers and detected color content. **Preserve color** keeps RGB scan streams. **Monochrome** requests grayscale or bilevel encoding where supported. **Lossless** keeps source image pixels and disables the color choice. The optional size target gives a checklist warning if exceeded. It does not force aggressive compression.
+- **Preserve color** and **Bookmarks Yes** are the defaults. Set **Bookmarks** to **No** to skip automatic bookmark extraction; authored bookmarks stay intact. **Settings → Processing** sets the defaults for automatic folder jobs and web uploads.
 - History shows progress and issue counts. Open a result to compare the source and output with linked zoom and scrolling. **Full scan** reveals the uncropped source. **OCR only** displays hidden text and can be blank on native PDF pages. Double-click a hidden line to correct it. **Overlay** helps check placement.
 - Inspect the checklist for numbering gaps, unusual order, repeated scans, edge ink, weak OCR and bookmark destinations. Blank and duplicate pages are retained. A skipped printed number may represent a plate, a blank or a new section. Unnumbered omissions and complete missing sections can go undetected. Check important pages against the binder.
 - Add a note to a page or selection. Use **Tools** to edit pages, crop, split, attach a rescan, update bookmarks and metadata, add red text, or run OCR again. Stitching takes consecutive left and right scans with matching scale and a strong shared edge. Inspect the seam. Cropping and stitching rasterize the affected pages. Recompression from the source can replace previous visible edits.
@@ -53,7 +54,7 @@ To upgrade an existing Unraid install, edit its container and set **Repository**
 
 The first successful job writes the PDF and archive automatically. Subsequent document edits stay in a draft. Use **Undo**, **Redo** or **Versions** to review earlier states. **Publish** verifies the PDF, updates the checklist and replaces the published output. A pending transaction is resumed on restart. External changes to an output stop publication.
 
-A combined archive contains unchanged source files in numbered folders. A source still appears if even one of its pages contributes to the published PDF. Fully replaced scans stay in private history for undo. File operations affect the PDF and archive together and require confirmation. Trash is recoverable. Batch actions run one job at a time. Reprocessing starts a new pair from the complete contributing source files, without the draft edits.
+A combined archive contains unchanged source files in numbered folders. A source still appears if even one of its pages contributes to the published PDF. Fully replaced scans stay in private history for undo. File operations affect the PDF and archive together and require confirmation. Completed, failed and cancelled items can be moved to Trash. Deleting individual Trash entries, or emptying Trash, removes only the list entries; files on disk stay permanently (including hidden `.trash` folders). Trash entries expire from the list after the retention period, 30 days by default in **Settings → Storage**. Batch actions run one job at a time. Reprocessing starts a new pair from the complete contributing source files, without the draft edits.
 
 ## Optional document assistant
 
